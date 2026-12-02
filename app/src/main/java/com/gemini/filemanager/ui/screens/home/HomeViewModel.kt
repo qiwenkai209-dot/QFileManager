@@ -5,6 +5,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.gemini.filemanager.core.background.AppBackgroundKeepAliveManager
 import com.gemini.filemanager.core.background.KeepAliveUiState
+import com.gemini.filemanager.core.bookmark.BookmarkStore
 import com.gemini.filemanager.core.file.FileScanner
 import com.gemini.filemanager.core.localsend.LocalSendManager
 import com.gemini.filemanager.core.m3u8.M3U8Scanner
@@ -26,12 +27,14 @@ data class HomeUiState(
     val cachedM3U8Count: Int = 0,
     val discoveredDevicesCount: Int = 0,
     val savedSmbCount: Int = 0,
+    val bookmarkCount: Int = 0,
     val isLoading: Boolean = false
 )
 
 class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val smbStore = SmbConnectionStore(application)
+    private val bookmarkStore = BookmarkStore(application)
     private val _uiState = MutableStateFlow(HomeUiState())
     val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
 
@@ -60,8 +63,15 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    fun refreshBookmarkCount() {
+        _uiState.value = _uiState.value.copy(
+            bookmarkCount = bookmarkStore.getBookmarks().size
+        )
+    }
+
     fun loadOverview() {
         refreshSmbCount()
+        refreshBookmarkCount()
         viewModelScope.launch {
             // 1. 立即获取存储容量（毫秒级直出，绝不受任何扫描影响）
             val overview = withContext(Dispatchers.IO) {

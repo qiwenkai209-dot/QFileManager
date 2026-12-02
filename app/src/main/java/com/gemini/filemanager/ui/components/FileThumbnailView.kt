@@ -249,9 +249,10 @@ fun FileThumbnailView(
     ) {
         when (category) {
             FileCategory.IMAGE -> {
+                val imageModel: Any = if (path.startsWith("content://")) Uri.parse(path) else File(path)
                 AsyncImage(
                     model = ImageRequest.Builder(context)
-                        .data(File(path))
+                        .data(imageModel)
                         .crossfade(true)
                         .size(160, 160)
                         .build(),

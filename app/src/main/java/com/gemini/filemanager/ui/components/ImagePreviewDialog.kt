@@ -67,7 +67,11 @@ fun ImagePreviewDialog(
     }
 
     val currentItem = dynamicList.getOrNull(currentIndex) ?: return
+    val isContentUri = currentItem.uri != null && "content".equals(currentItem.uri.scheme, ignoreCase = true)
     val currentFile = remember(currentItem.path) { File(currentItem.path) }
+    val currentImageModel: Any = remember(currentItem.path, currentItem.uri) {
+        if (isContentUri) currentItem.uri!! else currentFile
+    }
 
     var scale by remember(currentIndex) { mutableFloatStateOf(1f) }
     var offset by remember(currentIndex) { mutableStateOf(Offset.Zero) }
@@ -141,7 +145,7 @@ fun ImagePreviewDialog(
                 ) {
                     AsyncImage(
                         model = ImageRequest.Builder(context)
-                            .data(currentFile)
+                            .data(currentImageModel)
                             .crossfade(true)
                             .build(),
                         contentDescription = currentItem.name,
@@ -250,7 +254,14 @@ fun ImagePreviewDialog(
                                 )
                             }
                             // 分享当前图片
-                            IconButton(onClick = { FileUtils.shareFiles(context, listOf(currentFile)) }) {
+                            IconButton(onClick = {
+                                val contentUri = currentItem.uri
+                                if (isContentUri && contentUri != null) {
+                                    FileUtils.shareUris(context, listOf(contentUri), currentItem.mimeType)
+                                } else {
+                                    FileUtils.shareFiles(context, listOf(currentFile))
+                                }
+                            }) {
                                 Icon(
                                     imageVector = Icons.Default.Share,
                                     contentDescription = "分享",
@@ -258,7 +269,14 @@ fun ImagePreviewDialog(
                                 )
                             }
                             // 外部打开
-                            IconButton(onClick = { FileUtils.openFile(context, currentFile) }) {
+                            IconButton(onClick = {
+                                val contentUri = currentItem.uri
+                                if (isContentUri && contentUri != null) {
+                                    FileUtils.openUri(context, contentUri, currentItem.mimeType)
+                                } else {
+                                    FileUtils.openFile(context, currentFile)
+                                }
+                            }) {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Filled.OpenInNew,
                                     contentDescription = "外部应用打开",
@@ -331,21 +349,37 @@ fun ImagePreviewDialog(
                     onClick = {
                         val trimmed = renameInputText.trim()
                         if (trimmed.isNotBlank() && trimmed != currentItem.name) {
-                            val renamed = FileUtils.renameFile(context, currentFile, trimmed)
-                            if (renamed != null) {
-                                val newItem = currentItem.copy(
-                                    path = renamed.absolutePath,
-                                    name = renamed.name,
-                                    lastModified = renamed.lastModified(),
-                                    extension = renamed.extension
-                                )
-                                val updated = dynamicList.toMutableList()
-                                updated[currentIndex] = newItem
-                                dynamicList = updated
-                                onRenameSuccess?.invoke(currentItem, newItem)
-                                Toast.makeText(context, "重命名成功", Toast.LENGTH_SHORT).show()
+                            val contentUri = currentItem.uri
+                            if (isContentUri && contentUri != null) {
+                                val doc = androidx.documentfile.provider.DocumentFile.fromSingleUri(context, contentUri)
+                                val ok = doc?.renameTo(trimmed) == true
+                                if (ok) {
+                                    val newItem = currentItem.copy(name = trimmed)
+                                    val updated = dynamicList.toMutableList()
+                                    updated[currentIndex] = newItem
+                                    dynamicList = updated
+                                    onRenameSuccess?.invoke(currentItem, newItem)
+                                    Toast.makeText(context, "重命名成功", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, "重命名失败", Toast.LENGTH_SHORT).show()
+                                }
                             } else {
-                                Toast.makeText(context, "重命名失败，同名文件可能已存在", Toast.LENGTH_SHORT).show()
+                                val renamed = FileUtils.renameFile(context, currentFile, trimmed)
+                                if (renamed != null) {
+                                    val newItem = currentItem.copy(
+                                        path = renamed.absolutePath,
+                                        name = renamed.name,
+                                        lastModified = renamed.lastModified(),
+                                        extension = renamed.extension
+                                    )
+                                    val updated = dynamicList.toMutableList()
+                                    updated[currentIndex] = newItem
+                                    dynamicList = updated
+                                    onRenameSuccess?.invoke(currentItem, newItem)
+                                    Toast.makeText(context, "重命名成功", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, "重命名失败，同名文件可能已存在", Toast.LENGTH_SHORT).show()
+                                }
                             }
                         }
                         showRenameDialog = false

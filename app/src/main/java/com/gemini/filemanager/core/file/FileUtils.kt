@@ -109,6 +109,52 @@ object FileUtils {
         }
     }
 
+    fun openUri(context: Context, uri: Uri, mimeType: String = "*/*") {
+        try {
+            val resolvedMime = mimeType.ifBlank { context.contentResolver.getType(uri) ?: "*/*" }
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, resolvedMime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            try {
+                context.startActivity(intent)
+            } catch (_: Exception) {
+                val chooser = Intent.createChooser(intent, "选择打开方式").apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(chooser)
+            }
+        } catch (e: Throwable) {
+            e.printStackTrace()
+            android.widget.Toast.makeText(context, "无法打开该文件: ${e.localizedMessage ?: "未知错误"}", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun shareUris(context: Context, uris: List<Uri>, mimeType: String = "*/*") {
+        if (uris.isEmpty()) return
+        try {
+            val intent = if (uris.size == 1) {
+                Intent(Intent.ACTION_SEND).apply {
+                    putExtra(Intent.EXTRA_STREAM, uris.first())
+                    type = mimeType.ifBlank { context.contentResolver.getType(uris.first()) ?: "*/*" }
+                }
+            } else {
+                Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                    putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+                    type = mimeType.ifBlank { "*/*" }
+                }
+            }
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            context.startActivity(Intent.createChooser(intent, "分享文件").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+        } catch (e: Throwable) {
+            e.printStackTrace()
+            android.widget.Toast.makeText(context, "无法分享: ${e.localizedMessage ?: "未知错误"}", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+
     fun shareFiles(context: Context, files: List<File>) {
         if (files.isEmpty()) return
         val uris = files.map {

@@ -1,13 +1,23 @@
 package com.gemini.filemanager.ui.screens.explorer
 
+import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.usb.UsbManager
 import android.net.Uri
+import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -28,12 +38,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.gemini.filemanager.core.file.FileUtils
+import com.gemini.filemanager.core.file.UsbStorageHelper
 import com.gemini.filemanager.data.model.FileCategory
 import com.gemini.filemanager.data.model.FileItem
 import com.gemini.filemanager.ui.components.FileThumbnailView
@@ -54,6 +69,7 @@ fun StorageExplorerScreen(
 ) {
     val state by viewModel.uiState.collectAsState()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     var showSearch by remember { mutableStateOf(false) }
     var showSortMenu by remember { mutableStateOf(false) }
@@ -69,12 +85,69 @@ fun StorageExplorerScreen(
     var previewImageList by remember { mutableStateOf<List<FileItem>>(emptyList()) }
     var previewImageIndex by remember { mutableIntStateOf(0) }
     var playingMediaFile by remember { mutableStateOf<File?>(null) }
+    var playingMediaUri by remember { mutableStateOf<Uri?>(null) }
+    var playingMediaTitle by remember { mutableStateOf("媒体播放") }
     var playingIsAudio by remember { mutableStateOf(false) }
     var playingQueue by remember { mutableStateOf<List<PlayableMediaItem>>(emptyList()) }
     var playingQueueIndex by remember { mutableIntStateOf(0) }
 
     val breadcrumbListState = rememberLazyListState()
     val fileListState = rememberLazyListState()
+
+    val safTreeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val uri = result.data?.data
+            if (uri != null) {
+                viewModel.onSafTreeGranted(uri)
+                Toast.makeText(context, "已挂载外挂 USB 存储设备", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    // 监听 U 盘插拔 / 存储卷挂载事件并刷新设备列表
+    DisposableEffect(context) {
+        val usbReceiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                viewModel.refreshStorageDevices()
+            }
+        }
+        val mediaReceiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                viewModel.refreshStorageDevices()
+            }
+        }
+        val usbFilter = IntentFilter().apply {
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        }
+        val mediaFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_MEDIA_MOUNTED)
+            addAction(Intent.ACTION_MEDIA_UNMOUNTED)
+            addAction(Intent.ACTION_MEDIA_REMOVED)
+            addAction(Intent.ACTION_MEDIA_EJECT)
+            addDataScheme("file")
+        }
+        ContextCompat.registerReceiver(context, usbReceiver, usbFilter, ContextCompat.RECEIVER_EXPORTED)
+        ContextCompat.registerReceiver(context, mediaReceiver, mediaFilter, ContextCompat.RECEIVER_EXPORTED)
+        onDispose {
+            runCatching { context.unregisterReceiver(usbReceiver) }
+            runCatching { context.unregisterReceiver(mediaReceiver) }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshStorageDevices()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     // 自动平滑滚动到面包屑末端
     LaunchedEffect(state.breadcrumbs.size) {
@@ -120,9 +193,11 @@ fun StorageExplorerScreen(
                     } else {
                         Column {
                             Text(
-                                text = "手机存储",
+                                text = state.activeVolumeLabel,
                                 fontSize = 18.sp,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 text = if (state.filteredFiles.isNotEmpty()) "共 ${state.filteredFiles.size} 项" else "空目录",
@@ -195,7 +270,7 @@ fun StorageExplorerScreen(
         bottomBar = {
             // 剪贴板粘贴浮动栏
             AnimatedVisibility(
-                visible = state.clipboardAction != null && state.clipboardFiles.isNotEmpty(),
+                visible = state.clipboardAction != null && state.clipboardEntries.isNotEmpty(),
                 enter = fadeIn(),
                 exit = fadeOut()
             ) {
@@ -210,7 +285,7 @@ fun StorageExplorerScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "${if (state.clipboardAction == ClipboardAction.COPY) "复制" else "剪切"} ${state.clipboardFiles.size} 个项目",
+                            text = "${if (state.clipboardAction == ClipboardAction.COPY) "复制" else "剪切"} ${state.clipboardEntries.size} 个项目",
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Medium
                         )
@@ -276,7 +351,11 @@ fun StorageExplorerScreen(
                         if (onSendViaLocalSend != null) {
                             IconButton(onClick = {
                                 val selected = viewModel.getSelectedFiles()
-                                onSendViaLocalSend(selected)
+                                if (selected.isEmpty()) {
+                                    Toast.makeText(context, "外挂 U 盘文件请先复制/粘贴到手机存储后再互传", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    onSendViaLocalSend(selected)
+                                }
                             }) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     Icon(Icons.Default.NearMe, contentDescription = "互传", modifier = Modifier.size(22.dp))
@@ -288,7 +367,11 @@ fun StorageExplorerScreen(
                         if (onUploadToSmb != null) {
                             IconButton(onClick = {
                                 val selected = viewModel.getSelectedFiles()
-                                onUploadToSmb(selected)
+                                if (selected.isEmpty()) {
+                                    Toast.makeText(context, "外挂 U 盘文件请先复制/粘贴到手机存储后再上传", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    onUploadToSmb(selected)
+                                }
                             }) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     Icon(Icons.Default.CloudUpload, contentDescription = "上传SMB", modifier = Modifier.size(22.dp))
@@ -306,12 +389,124 @@ fun StorageExplorerScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
+            // 存储卷与外挂 U 盘设备选择栏
+            LazyRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(state.storageDevices, key = { it.id }) { device ->
+                    val isActive = state.activeVolumeId == device.id
+                    val capText = if (device.totalBytes > 0L) {
+                        " · 余 ${FileUtils.formatFileSize(device.availableBytes)}"
+                    } else if (!device.hasAccess) {
+                        " · 点击授权"
+                    } else ""
+
+                    FilterChip(
+                        selected = isActive,
+                        onClick = {
+                            viewModel.selectStorageDevice(device) { targetDev ->
+                                safTreeLauncher.launch(UsbStorageHelper.buildOpenDocumentTreeIntent(targetDev.storageVolume))
+                            }
+                        },
+                        label = {
+                            Text(
+                                text = "${device.label}$capText",
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (device.isPrimary) Icons.Default.PhoneAndroid else Icons.Default.Usb,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    )
+                }
+
+                item(key = "add_usb_saf") {
+                    AssistChip(
+                        onClick = {
+                            safTreeLauncher.launch(UsbStorageHelper.buildOpenDocumentTreeIntent(null))
+                        },
+                        label = {
+                            Text("挂载/授权U盘", fontSize = 12.sp)
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Usb,
+                                contentDescription = "挂载外挂U盘",
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    )
+                }
+            }
+
+            // 如果检测到 USB Host 接入的大容量设备但尚未获得文件访问授权，给出显著一键挂载卡片
+            val hasAccessibleUsb = state.storageDevices.any { !it.isPrimary && it.hasAccess }
+            if (state.rawUsbDevices.isNotEmpty() && !hasAccessibleUsb) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable {
+                            val pendingVol = state.storageDevices.firstOrNull { !it.isPrimary }?.storageVolume
+                            safTreeLauncher.launch(UsbStorageHelper.buildOpenDocumentTreeIntent(pendingVol))
+                        },
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Default.Usb,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "已检测到外挂 U 盘：${state.rawUsbDevices.joinToString(" / ") { it.displayName }}",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "点击此处选择 U 盘根目录完成授权，即可浏览与播放其中文件",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            Icons.Default.ChevronRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+
             // 面包屑层级导航栏
             LazyRow(
                 state = breadcrumbListState,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
@@ -329,7 +524,13 @@ fun StorageExplorerScreen(
                             )
                         },
                         leadingIcon = if (index == 0) {
-                            { Icon(Icons.Default.PhoneAndroid, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                            {
+                                Icon(
+                                    imageVector = if (state.activeVolumeId == "primary") Icons.Default.PhoneAndroid else Icons.Default.Usb,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                         } else null
                     )
                 }
@@ -351,7 +552,10 @@ fun StorageExplorerScreen(
                             modifier = Modifier.size(64.dp)
                         )
                         Spacer(modifier = Modifier.height(8.dp))
-                        Text("空目录或未搜索到匹配项", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            text = state.errorMessage ?: "空目录或未搜索到匹配项",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             } else {
@@ -371,7 +575,11 @@ fun StorageExplorerScreen(
                                 if (state.isSelectionMode) {
                                     viewModel.toggleSelection(item.path)
                                 } else if (item.isDirectory) {
-                                    viewModel.openDirectory(File(item.path))
+                                    if (state.isSafMode || item.path.startsWith("content://")) {
+                                        viewModel.openSafItem(item)
+                                    } else {
+                                        viewModel.openDirectory(File(item.path))
+                                    }
                                 } else if (item.category == FileCategory.IMAGE) {
                                     val images = state.filteredFiles.filter { !it.isDirectory && it.category == FileCategory.IMAGE }
                                     val idx = images.indexOfFirst { it.path == item.path }.coerceAtLeast(0)
@@ -381,23 +589,35 @@ fun StorageExplorerScreen(
                                     val medias = state.filteredFiles.filter { !it.isDirectory && it.category == item.category }
                                     val isAud = (item.category == FileCategory.AUDIO)
                                     val queue = medias.map { m ->
-                                        val mFile = File(m.path)
+                                        val isContent = m.path.startsWith("content://")
+                                        val mFile = if (isContent) null else File(m.path)
+                                        val mUri = m.uri ?: if (mFile != null) Uri.fromFile(mFile) else Uri.parse(m.path)
                                         PlayableMediaItem(
                                             id = m.path,
                                             title = m.name,
                                             fileSizeBytes = m.size,
                                             isAudio = isAud,
-                                            directUri = Uri.fromFile(mFile),
-                                            mimeType = FileUtils.getMimeType(mFile)
+                                            directUri = mUri,
+                                            mimeType = m.mimeType.ifBlank {
+                                                if (mFile != null) FileUtils.getMimeType(mFile) else "*/*"
+                                            }
                                         )
                                     }
                                     val idx = queue.indexOfFirst { it.id == item.path }.coerceAtLeast(0)
                                     playingQueue = queue
                                     playingQueueIndex = idx
-                                    playingMediaFile = File(item.path)
+                                    val isContent = item.path.startsWith("content://")
+                                    playingMediaFile = if (isContent) null else File(item.path)
+                                    playingMediaUri = item.uri ?: Uri.parse(item.path)
+                                    playingMediaTitle = item.name
                                     playingIsAudio = isAud
                                 } else {
-                                    FileUtils.openFile(context, File(item.path))
+                                    val contentUri = item.uri
+                                    if ((state.isSafMode || item.path.startsWith("content://")) && contentUri != null) {
+                                        FileUtils.openUri(context, contentUri, item.mimeType)
+                                    } else {
+                                        FileUtils.openFile(context, File(item.path))
+                                    }
                                 }
                             },
                             onLongClick = {
@@ -482,7 +702,7 @@ fun StorageExplorerScreen(
                     val target = renamingItem
                     val name = renameInputText.trim()
                     if (target != null && name.isNotBlank()) {
-                        viewModel.renameItem(target.path, name) { success, err ->
+                        viewModel.renameItem(target, name) { success, err ->
                             if (!success) {
                                 Toast.makeText(context, err ?: "重命名失败", Toast.LENGTH_SHORT).show()
                             }
@@ -511,7 +731,7 @@ fun StorageExplorerScreen(
                 Button(
                     onClick = {
                         itemToDelete?.let { target ->
-                            viewModel.deleteSingleFile(File(target.path)) { success ->
+                            viewModel.deleteSingleItem(target) { success ->
                                 if (success) {
                                     Toast.makeText(context, "已删除", Toast.LENGTH_SHORT).show()
                                 } else {
@@ -574,10 +794,11 @@ fun StorageExplorerScreen(
     }
 
     // 高级音视频播放器弹窗
-    if (playingMediaFile != null) {
+    if (playingMediaFile != null || playingMediaUri != null) {
         VideoPlayerDialog(
             videoFile = playingMediaFile,
-            title = playingMediaFile?.name ?: "媒体播放",
+            videoUri = playingMediaUri,
+            title = playingMediaTitle,
             isAudio = playingIsAudio,
             mediaQueue = playingQueue,
             initialIndex = playingQueueIndex,
@@ -586,6 +807,7 @@ fun StorageExplorerScreen(
             },
             onDismissRequest = {
                 playingMediaFile = null
+                playingMediaUri = null
                 playingQueue = emptyList()
             }
         )

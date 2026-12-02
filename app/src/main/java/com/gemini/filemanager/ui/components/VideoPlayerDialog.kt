@@ -6,6 +6,7 @@ import android.content.pm.ActivityInfo
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.view.TextureView
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -51,7 +52,10 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -196,7 +200,11 @@ fun VideoPlayerDialog(
 
     val context = LocalContext.current
     val activity = context as? Activity
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+    val playerPrefs = remember(context) {
+        context.getSharedPreferences("player_prefs", Context.MODE_PRIVATE)
+    }
 
     var dynamicQueue by remember(effectiveQueue) { mutableStateOf(effectiveQueue) }
     var currentIndex by remember(dynamicQueue, initialIndex) {
@@ -234,6 +242,7 @@ fun VideoPlayerDialog(
     var showPlaylistSheet by remember { mutableStateOf(false) }
     var showTracksSheet by remember { mutableStateOf(false) }
     var showSpeedMenu by remember { mutableStateOf(false) }
+    var showBrightnessOverlay by remember { mutableStateOf(false) }
     var resumePromptPosMs by remember { mutableLongStateOf(0L) }
 
     var videoWidth by remember { mutableIntStateOf(0) }
@@ -246,8 +255,13 @@ fun VideoPlayerDialog(
 
     var gestureHud by remember { mutableStateOf<GestureHudState?>(null) }
     var transientHudNonce by remember { mutableIntStateOf(0) }
+    var isGestureDragging by remember { mutableStateOf(false) }
+    var activeGestureMode by remember { mutableIntStateOf(0) }
+    var isDisposed by remember { mutableStateOf(false) }
     var dialogWindowRef by remember { mutableStateOf<android.view.Window?>(null) }
-    var windowBrightness by remember { mutableFloatStateOf(-1f) }
+    var windowBrightness by remember {
+        mutableFloatStateOf(playerPrefs.getFloat("window_brightness", -1f))
+    }
 
     // 初始化 Media3 ExoPlayer（快速起播缓冲策略 + 全格式提取器 + 直连 SMB 数据源）
     val exoPlayer = remember {
@@ -295,6 +309,50 @@ fun VideoPlayerDialog(
         }
     }
 
+    fun getEffectiveBrightness(): Float {
+        if (windowBrightness >= 0f) return windowBrightness.coerceIn(0.02f, 1f)
+        val winVal = dialogWindowRef?.attributes?.screenBrightness ?: -1f
+        if (winVal >= 0f) return winVal.coerceIn(0.02f, 1f)
+        return try {
+            val sys = Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+            (sys / 255f).coerceIn(0.05f, 1f)
+        } catch (_: Exception) {
+            0.5f
+        }
+    }
+
+    fun applyWindowBrightness(newValue: Float, persist: Boolean = true) {
+        val normalized = if (newValue < 0f) WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE else newValue.coerceIn(0.02f, 1f)
+        windowBrightness = normalized
+        if (persist) {
+            playerPrefs.edit().putFloat("window_brightness", normalized).apply()
+        }
+        dialogWindowRef?.let { win ->
+            val lp = win.attributes
+            lp.screenBrightness = normalized
+            win.attributes = lp
+        }
+        activity?.window?.let { win ->
+            val lp = win.attributes
+            lp.screenBrightness = normalized
+            win.attributes = lp
+        }
+    }
+
+    fun stopPlaybackImmediately() {
+        saveCurrentPositionNow()
+        try {
+            exoPlayer.playWhenReady = false
+            exoPlayer.pause()
+            exoPlayer.stop()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun markControlsInteraction() {
+        lastControlsInteractionMs = System.currentTimeMillis()
+    }
+
     // 切换队列项或重试时加载媒体源
     LaunchedEffect(currentIndex, retryNonce) {
         saveCurrentPositionNow()
@@ -319,6 +377,10 @@ fun VideoPlayerDialog(
         } catch (e: Exception) {
             playerErrorMessage = e.message ?: "无法加载媒体流"
             null
+        }
+
+        if (isDisposed) {
+            return@LaunchedEffect
         }
 
         if (prepared == null || prepared.mediaItem.directUri == null) {
@@ -376,12 +438,21 @@ fun VideoPlayerDialog(
         }
     }
 
-    // 瞬时手势提示自动隐藏
-    LaunchedEffect(transientHudNonce) {
-        if (transientHudNonce > 0) {
-            delay(900)
-            if (gestureHud?.type == GestureHudType.STEP_SEEK) {
-                gestureHud = null
+    // 手势 HUD 与快进进度提示自动隐藏兜底（防止任何手势中断导致提示常驻不消失）
+    LaunchedEffect(gestureHud, isGestureDragging, isLongPressBoost, transientHudNonce) {
+        val hud = gestureHud ?: return@LaunchedEffect
+        when {
+            hud.type == GestureHudType.STEP_SEEK -> {
+                delay(900)
+                if (gestureHud?.type == GestureHudType.STEP_SEEK) {
+                    gestureHud = null
+                }
+            }
+            !isGestureDragging && !isLongPressBoost -> {
+                delay(650)
+                if (!isGestureDragging && !isLongPressBoost) {
+                    gestureHud = null
+                }
             }
         }
     }
@@ -501,14 +572,36 @@ fun VideoPlayerDialog(
 
     // 控制栏 4 秒自动淡出（独立轮询，不受其他状态变化影响）
     LaunchedEffect(isFullScreen) {
+        if (isFullScreen) {
+            showControls = true
+            lastControlsInteractionMs = System.currentTimeMillis()
+        }
         while (true) {
             delay(500)
-            if (isFullScreen && showControls && !isDraggingSlider && !showSpeedMenu && !showTracksSheet && !showPlaylistSheet) {
+            if (isFullScreen && showControls && !isDraggingSlider && !showSpeedMenu && !showTracksSheet && !showPlaylistSheet && !showBrightnessOverlay) {
                 val elapsed = System.currentTimeMillis() - lastControlsInteractionMs
                 if (elapsed >= 4000L) {
                     showControls = false
                 }
             }
+        }
+    }
+
+    // 退出界面（退后台、熄屏、切应用）时自动暂停/停止播放
+    DisposableEffect(lifecycleOwner, exoPlayer) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                saveCurrentPositionNow()
+                try {
+                    exoPlayer.playWhenReady = false
+                    exoPlayer.pause()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -550,9 +643,10 @@ fun VideoPlayerDialog(
         }
     }
 
-    // 资源释放
+    // 资源释放：退出播放界面时彻底停止播放并释放播放器资源
     DisposableEffect(Unit) {
         onDispose {
+            isDisposed = true
             saveCurrentPositionNow()
             // 1. 优先立即释放并关闭 SMB 流会话，强行中断底层正在阻塞的网络读取
             allocatedTokens.forEach { token ->
@@ -563,26 +657,33 @@ fun VideoPlayerDialog(
                     }
                 }
             }
-            // 2. 主线程零等待脱离视图并停止播放
+            // 2. 主线程停止播放并安全释放 ExoPlayer（ExoPlayer 要求在主线程调用 release）
             val playerToRelease = exoPlayer
             try {
+                playerToRelease.playWhenReady = false
+                playerToRelease.pause()
                 playerToRelease.stop()
                 playerToRelease.clearMediaItems()
                 playerToRelease.setVideoTextureView(null)
+                playerToRelease.release()
             } catch (_: Exception) {
-            }
-            // 3. 异步提交 release 到守护线程，主线程毫秒级秒退，绝不卡死
-            playerReleaseExecutor.execute {
-                try {
-                    playerToRelease.release()
-                } catch (_: Exception) {
+                playerReleaseExecutor.execute {
+                    try {
+                        playerToRelease.release()
+                    } catch (_: Exception) {
+                    }
                 }
             }
             if (activity != null) {
                 activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                val lp = activity.window.attributes
+                lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                activity.window.attributes = lp
+                activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 val insetsController = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
                 insetsController.show(WindowInsetsCompat.Type.systemBars())
             }
+            playerReleaseExecutor.shutdown()
         }
     }
 
@@ -591,6 +692,7 @@ fun VideoPlayerDialog(
         val safePos = targetMs.coerceIn(0L, safeMax)
         exoPlayer.seekTo(safePos)
         currentPositionMs = safePos
+        markControlsInteraction()
     }
 
     val handleSeekBy: (Long) -> Unit = { deltaMs ->
@@ -598,6 +700,7 @@ fun VideoPlayerDialog(
     }
 
     val handleTogglePlay: () -> Unit = {
+        markControlsInteraction()
         if (exoPlayer.playbackState == Player.STATE_ENDED) {
             exoPlayer.seekTo(0L)
             exoPlayer.playWhenReady = true
@@ -611,6 +714,12 @@ fun VideoPlayerDialog(
     }
 
     val handleOpenExternal: () -> Unit = {
+        saveCurrentPositionNow()
+        try {
+            exoPlayer.playWhenReady = false
+            exoPlayer.pause()
+        } catch (_: Exception) {
+        }
         val prepared = currentPrepared
         val currentLocal = currentQueueItem.directUri?.path?.let { File(it) } ?: videoFile
         if (currentLocal != null && currentLocal.exists()) {
@@ -623,6 +732,13 @@ fun VideoPlayerDialog(
         }
     }
 
+    val latestDurationMs by rememberUpdatedState(durationMs)
+    val latestCurrentPositionMs by rememberUpdatedState(currentPositionMs)
+    val latestIsFullScreen by rememberUpdatedState(isFullScreen)
+    val latestHandleSeekTo by rememberUpdatedState(handleSeekTo)
+    val latestHandleSeekBy by rememberUpdatedState(handleSeekBy)
+    val latestHandleTogglePlay by rememberUpdatedState(handleTogglePlay)
+
     val hasPrev = currentIndex > 0
     val hasNext = currentIndex < dynamicQueue.lastIndex
     val activeTitle = currentPrepared?.mediaItem?.title ?: currentQueueItem.title
@@ -631,13 +747,16 @@ fun VideoPlayerDialog(
 
     Dialog(
         onDismissRequest = {
-            if (showPlaylistSheet) {
+            if (showBrightnessOverlay) {
+                showBrightnessOverlay = false
+            } else if (showPlaylistSheet) {
                 showPlaylistSheet = false
             } else if (showTracksSheet) {
                 showTracksSheet = false
             } else if (isFullScreen) {
                 isFullScreen = false
             } else {
+                stopPlaybackImmediately()
                 onDismissRequest()
             }
         },
@@ -649,7 +768,9 @@ fun VideoPlayerDialog(
         )
     ) {
         val view = LocalView.current
-        DisposableEffect(view, isFullScreen) {
+        val shouldKeepScreenOn = isPlaying || isBuffering || isPreparingSource
+
+        DisposableEffect(view, isFullScreen, windowBrightness) {
             var parent = view.parent
             while (parent != null && parent !is DialogWindowProvider && parent !is android.app.Dialog) {
                 parent = parent.parent
@@ -662,6 +783,11 @@ fun VideoPlayerDialog(
             dialogWindowRef = dialogWindow
 
             dialogWindow?.let { win ->
+                if (windowBrightness >= 0f) {
+                    val lp = win.attributes
+                    lp.screenBrightness = windowBrightness.coerceIn(0.02f, 1f)
+                    win.attributes = lp
+                }
                 if (isFullScreen) {
                     win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
                     win.setFlags(
@@ -684,6 +810,24 @@ fun VideoPlayerDialog(
                 }
             }
             onDispose { }
+        }
+
+        // 播放时保持屏幕常亮
+        DisposableEffect(dialogWindowRef, activity, view, shouldKeepScreenOn) {
+            if (shouldKeepScreenOn) {
+                view.keepScreenOn = true
+                dialogWindowRef?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                view.keepScreenOn = false
+                dialogWindowRef?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            onDispose {
+                view.keepScreenOn = false
+                dialogWindowRef?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
         }
 
         Surface(
@@ -779,7 +923,10 @@ fun VideoPlayerDialog(
                                         )
                                     }
                                 }
-                                IconButton(onClick = onDismissRequest) {
+                                IconButton(onClick = {
+                                    stopPlaybackImmediately()
+                                    onDismissRequest()
+                                }) {
                                     Icon(Icons.Default.Close, contentDescription = "关闭")
                                 }
                             }
@@ -959,7 +1106,7 @@ fun VideoPlayerDialog(
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .pointerInput(isFullScreen, durationMs, currentPositionMs) {
+                                    .pointerInput(Unit) {
                                         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
                                         val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
                                         val touchSlop = viewConfiguration.touchSlop
@@ -969,127 +1116,129 @@ fun VideoPlayerDialog(
                                             var mode = 0 // 0=未定, 1=水平进度, 2=左亮度, 3=右音量
                                             var totalDx = 0f
                                             var totalDy = 0f
-                                            var dragStartPosMs = currentPositionMs
-                                            var previewTargetMs = currentPositionMs
+                                            var dragStartPosMs = latestCurrentPositionMs
+                                            var previewTargetMs = dragStartPosMs
                                             val startVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat()
                                             var currentVolFloat = startVolume
-                                            val startBrightness = if (windowBrightness >= 0f) {
-                                                windowBrightness
-                                            } else {
-                                                val attrVal = dialogWindowRef?.attributes?.screenBrightness ?: -1f
-                                                if (attrVal >= 0f) attrVal else 0.5f
-                                            }
-                                            var currentBright = startBrightness
+                                            var currentBright = getEffectiveBrightness()
                                             val isLeftHalf = down.position.x < size.width / 2f
 
-                                            while (true) {
-                                                val event = awaitPointerEvent()
-                                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                                if (!change.pressed) {
-                                                    if (mode == 1) {
-                                                        handleSeekTo(previewTargetMs)
+                                            try {
+                                                while (true) {
+                                                    val event = awaitPointerEvent()
+                                                    val change = event.changes.firstOrNull { it.id == down.id }
+                                                    if (change == null || !change.pressed || event.changes.none { it.pressed }) {
+                                                        if (mode == 1) {
+                                                            latestHandleSeekTo(previewTargetMs)
+                                                        }
+                                                        break
                                                     }
-                                                    if (mode != 0) {
-                                                        gestureHud = null
-                                                    }
-                                                    break
-                                                }
-                                                val delta = change.positionChange()
-                                                totalDx += delta.x
-                                                totalDy += delta.y
+                                                    val delta = change.positionChange()
+                                                    totalDx += delta.x
+                                                    totalDy += delta.y
 
-                                                if (mode == 0) {
-                                                    if (abs(totalDx) > touchSlop || abs(totalDy) > touchSlop) {
-                                                        if (abs(totalDx) > abs(totalDy) && durationMs > 0L) {
-                                                            mode = 1
-                                                            dragStartPosMs = currentPositionMs
-                                                        } else if (isFullScreen && abs(totalDy) >= abs(totalDx)) {
-                                                            mode = if (isLeftHalf) 2 else 3
-                                                        } else {
-                                                            break
+                                                    if (mode == 0) {
+                                                        if (abs(totalDx) > touchSlop || abs(totalDy) > touchSlop) {
+                                                            if (abs(totalDx) > abs(totalDy) && latestDurationMs > 0L) {
+                                                                mode = 1
+                                                                activeGestureMode = 1
+                                                                isGestureDragging = true
+                                                                dragStartPosMs = latestCurrentPositionMs
+                                                                previewTargetMs = dragStartPosMs
+                                                            } else if (abs(totalDy) >= abs(totalDx)) {
+                                                                mode = if (isLeftHalf) 2 else 3
+                                                                activeGestureMode = mode
+                                                                isGestureDragging = true
+                                                            } else {
+                                                                break
+                                                            }
+                                                        }
+                                                    }
+
+                                                    when (mode) {
+                                                        1 -> {
+                                                            change.consume()
+                                                            val dur = latestDurationMs.coerceAtLeast(1L)
+                                                            val ratio = totalDx / size.width.coerceAtLeast(1)
+                                                            val deltaMs = (ratio * 90_000L).toLong()
+                                                            previewTargetMs = (dragStartPosMs + deltaMs).coerceIn(0L, dur)
+                                                            val sign = if (deltaMs >= 0L) "+" else "-"
+                                                            gestureHud = GestureHudState(
+                                                                type = GestureHudType.SEEK,
+                                                                primaryText = "${formatTimeMs(previewTargetMs)} / ${formatTimeMs(dur)}",
+                                                                secondaryText = "$sign${abs(deltaMs) / 1000}s",
+                                                                progress = (previewTargetMs.toFloat() / dur).coerceIn(0f, 1f)
+                                                            )
+                                                        }
+                                                        2 -> {
+                                                            change.consume()
+                                                            currentBright = (currentBright - delta.y / (size.height * 0.7f)).coerceIn(0.02f, 1f)
+                                                            applyWindowBrightness(currentBright, persist = true)
+                                                            gestureHud = GestureHudState(
+                                                                type = GestureHudType.BRIGHTNESS,
+                                                                primaryText = "亮度 ${(currentBright * 100).toInt()}%",
+                                                                progress = currentBright
+                                                            )
+                                                        }
+                                                        3 -> {
+                                                            change.consume()
+                                                            currentVolFloat = (currentVolFloat - (delta.y / (size.height * 0.7f)) * maxVolume)
+                                                                .coerceIn(0f, maxVolume.toFloat())
+                                                            val newVol = currentVolFloat.toInt().coerceIn(0, maxVolume)
+                                                            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, newVol, 0)
+                                                            val volRatio = currentVolFloat / maxVolume.toFloat()
+                                                            gestureHud = GestureHudState(
+                                                                type = GestureHudType.VOLUME,
+                                                                primaryText = "音量 ${(volRatio * 100).toInt()}%",
+                                                                progress = volRatio
+                                                            )
                                                         }
                                                     }
                                                 }
-
-                                                when (mode) {
-                                                    1 -> {
-                                                        change.consume()
-                                                        val ratio = totalDx / size.width.coerceAtLeast(1)
-                                                        val deltaMs = (ratio * 90_000L).toLong()
-                                                        previewTargetMs = (dragStartPosMs + deltaMs).coerceIn(0L, durationMs)
-                                                        val sign = if (deltaMs >= 0L) "+" else "-"
-                                                        gestureHud = GestureHudState(
-                                                            type = GestureHudType.SEEK,
-                                                            primaryText = "${formatTimeMs(previewTargetMs)} / ${formatTimeMs(durationMs)}",
-                                                            secondaryText = "$sign${abs(deltaMs) / 1000}s",
-                                                            progress = (previewTargetMs.toFloat() / durationMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
-                                                        )
-                                                    }
-                                                    2 -> {
-                                                        change.consume()
-                                                        currentBright = (currentBright - delta.y / (size.height * 0.7f)).coerceIn(0.02f, 1f)
-                                                        windowBrightness = currentBright
-                                                        dialogWindowRef?.let { win ->
-                                                            val lp = win.attributes
-                                                            lp.screenBrightness = currentBright
-                                                            win.attributes = lp
-                                                        }
-                                                        gestureHud = GestureHudState(
-                                                            type = GestureHudType.BRIGHTNESS,
-                                                            primaryText = "亮度 ${(currentBright * 100).toInt()}%",
-                                                            progress = currentBright
-                                                        )
-                                                    }
-                                                    3 -> {
-                                                        change.consume()
-                                                        currentVolFloat = (currentVolFloat - (delta.y / (size.height * 0.7f)) * maxVolume)
-                                                            .coerceIn(0f, maxVolume.toFloat())
-                                                        val newVol = currentVolFloat.toInt().coerceIn(0, maxVolume)
-                                                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, newVol, 0)
-                                                        val volRatio = currentVolFloat / maxVolume.toFloat()
-                                                        gestureHud = GestureHudState(
-                                                            type = GestureHudType.VOLUME,
-                                                            primaryText = "音量 ${(volRatio * 100).toInt()}%",
-                                                            progress = volRatio
-                                                        )
-                                                    }
+                                            } finally {
+                                                isGestureDragging = false
+                                                activeGestureMode = 0
+                                                if (mode != 0) {
+                                                    gestureHud = null
                                                 }
                                             }
                                         }
                                     }
-                                    .pointerInput(isFullScreen, playbackSpeed) {
+                                    .pointerInput(Unit) {
                                         detectTapGestures(
                                             onTap = {
                                                 showControls = !showControls
-                                                if (showControls) lastControlsInteractionMs = System.currentTimeMillis()
+                                                if (showControls) markControlsInteraction()
                                             },
                                             onDoubleTap = { tapOffset ->
-                                                if (isFullScreen) {
+                                                if (latestIsFullScreen) {
                                                     when {
                                                         tapOffset.x < size.width * 0.33f -> {
-                                                            handleSeekBy(-10_000L)
+                                                            latestHandleSeekBy(-10_000L)
                                                             gestureHud = GestureHudState(GestureHudType.STEP_SEEK, "快退 10 秒")
                                                             transientHudNonce++
                                                         }
                                                         tapOffset.x > size.width * 0.67f -> {
-                                                            handleSeekBy(10_000L)
+                                                            latestHandleSeekBy(10_000L)
                                                             gestureHud = GestureHudState(GestureHudType.STEP_SEEK, "快进 10 秒")
                                                             transientHudNonce++
                                                         }
-                                                        else -> handleTogglePlay()
+                                                        else -> latestHandleTogglePlay()
                                                     }
                                                 } else {
-                                                    handleTogglePlay()
+                                                    latestHandleTogglePlay()
                                                 }
                                             },
                                             onPress = {
                                                 val boostJob = scope.launch {
                                                     delay(420)
-                                                    isLongPressBoost = true
-                                                    gestureHud = GestureHudState(
-                                                        type = GestureHudType.SPEED_2X,
-                                                        primaryText = "2.0x 倍速快进中"
-                                                    )
+                                                    if (!isGestureDragging && activeGestureMode == 0) {
+                                                        isLongPressBoost = true
+                                                        gestureHud = GestureHudState(
+                                                            type = GestureHudType.SPEED_2X,
+                                                            primaryText = "2.0x 倍速快进中"
+                                                        )
+                                                    }
                                                 }
                                                 try {
                                                     tryAwaitRelease()
@@ -1117,9 +1266,16 @@ fun VideoPlayerDialog(
                         }
                     }
 
-                    // 非全屏模式下的控制条与高级功能快捷行
+                    // 非全屏模式下的控制条与亮度调节、高级功能快捷行
                     if (!isFullScreen) {
-                        Spacer(modifier = Modifier.height(10.dp))
+                        Spacer(modifier = Modifier.height(8.dp))
+                        BrightnessSliderBar(
+                            brightness = windowBrightness,
+                            effectiveBrightness = getEffectiveBrightness(),
+                            onBrightnessChange = { applyWindowBrightness(it, persist = true) },
+                            onResetAuto = { applyWindowBrightness(-1f, persist = true) }
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
                         PlayerControlPanel(
                             isPlaying = isPlaying,
                             currentPositionMs = currentPositionMs,
@@ -1194,14 +1350,53 @@ fun VideoPlayerDialog(
                             onSeekBy = handleSeekBy,
                             onPrevItem = { if (hasPrev) currentIndex-- },
                             onNextItem = { if (hasNext) currentIndex++ },
-                            onToggleLoop = { loopSingleItem = !loopSingleItem },
-                            onOpenSpeedMenu = { showSpeedMenu = true },
-                            onOpenTracksSheet = { showTracksSheet = true },
-                            onOpenPlaylistSheet = { showPlaylistSheet = true },
+                            onToggleLoop = {
+                                loopSingleItem = !loopSingleItem
+                                markControlsInteraction()
+                            },
+                            onOpenSpeedMenu = {
+                                markControlsInteraction()
+                                showSpeedMenu = true
+                            },
+                            onOpenTracksSheet = {
+                                markControlsInteraction()
+                                showTracksSheet = true
+                            },
+                            onOpenPlaylistSheet = {
+                                markControlsInteraction()
+                                showPlaylistSheet = true
+                            },
+                            onOpenBrightness = {
+                                markControlsInteraction()
+                                showBrightnessOverlay = true
+                            },
                             onToggleFullScreen = { isFullScreen = false },
-                            onDraggingChange = { isDraggingSlider = it }
+                            onDraggingChange = { dragging ->
+                                isDraggingSlider = dragging
+                                markControlsInteraction()
+                            }
                         )
                     }
+                }
+
+                // 亮度调节弹窗（全屏模式可用）
+                if (showBrightnessOverlay) {
+                    BrightnessSelectorOverlay(
+                        brightness = windowBrightness,
+                        effectiveBrightness = getEffectiveBrightness(),
+                        onBrightnessChange = {
+                            markControlsInteraction()
+                            applyWindowBrightness(it, persist = true)
+                        },
+                        onResetAuto = {
+                            markControlsInteraction()
+                            applyWindowBrightness(-1f, persist = true)
+                        },
+                        onDismiss = {
+                            markControlsInteraction()
+                            showBrightnessOverlay = false
+                        }
+                    )
                 }
 
                 // 倍速选择弹窗
@@ -1533,6 +1728,7 @@ private fun FullScreenOverlayControls(
     onOpenSpeedMenu: () -> Unit,
     onOpenTracksSheet: () -> Unit,
     onOpenPlaylistSheet: () -> Unit,
+    onOpenBrightness: () -> Unit = {},
     onToggleFullScreen: () -> Unit,
     onDraggingChange: (Boolean) -> Unit
 ) {
@@ -1607,6 +1803,9 @@ private fun FullScreenOverlayControls(
                 IconButton(onClick = onRename) {
                     Icon(Icons.Default.Edit, contentDescription = "重命名", tint = Color.White)
                 }
+            }
+            IconButton(onClick = onOpenBrightness) {
+                Icon(Icons.Default.Brightness6, contentDescription = "调节亮度", tint = Color.White)
             }
             IconButton(onClick = onToggleOrientation) {
                 Icon(Icons.Default.ScreenRotation, contentDescription = "旋转屏幕", tint = Color.White)
@@ -1916,6 +2115,140 @@ private fun PlayerControlPanel(
                         contentDescription = "下一集",
                         tint = if (hasNext) primaryTint else textColor.copy(alpha = 0.35f)
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BrightnessSliderBar(
+    brightness: Float,
+    effectiveBrightness: Float,
+    onBrightnessChange: (Float) -> Unit,
+    onResetAuto: () -> Unit
+) {
+    val isAuto = brightness < 0f
+    val displayValue = if (isAuto) effectiveBrightness else brightness.coerceIn(0.02f, 1f)
+    val percentText = if (isAuto) "自动" else "${(displayValue * 100).toInt()}%"
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
+            .padding(horizontal = 10.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = Icons.Default.Brightness6,
+            contentDescription = "亮度",
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(18.dp)
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+            text = "亮度",
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Slider(
+            value = displayValue,
+            onValueChange = { onBrightnessChange(it) },
+            valueRange = 0.02f..1.0f,
+            modifier = Modifier
+                .weight(1f)
+                .height(28.dp)
+                .padding(horizontal = 6.dp)
+        )
+        Text(
+            text = percentText,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.width(34.dp),
+            textAlign = TextAlign.End
+        )
+        if (!isAuto) {
+            TextButton(
+                onClick = onResetAuto,
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                modifier = Modifier.height(26.dp)
+            ) {
+                Text("自动", fontSize = 11.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun BrightnessSelectorOverlay(
+    brightness: Float,
+    effectiveBrightness: Float,
+    onBrightnessChange: (Float) -> Unit,
+    onResetAuto: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val isAuto = brightness < 0f
+    val displayValue = if (isAuto) effectiveBrightness else brightness.coerceIn(0.02f, 1f)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.45f))
+            .clickable { onDismiss() },
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 8.dp,
+            modifier = Modifier
+                .widthIn(min = 270.dp, max = 340.dp)
+                .clickable(enabled = false) {}
+        ) {
+            Column(modifier = Modifier.padding(18.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Default.Brightness6,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("屏幕亮度调节", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Text(
+                        text = if (isAuto) "跟随系统" else "${(displayValue * 100).toInt()}%",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+                Slider(
+                    value = displayValue,
+                    onValueChange = { onBrightnessChange(it) },
+                    valueRange = 0.02f..1.0f,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(onClick = onResetAuto) {
+                        Text("恢复系统默认")
+                    }
+                    Button(onClick = onDismiss) {
+                        Text("完成")
+                    }
                 }
             }
         }

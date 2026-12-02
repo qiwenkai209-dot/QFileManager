@@ -43,6 +43,7 @@ import com.gemini.filemanager.core.background.AppBackgroundKeepAliveManager
 import com.gemini.filemanager.core.file.FileUtils
 import com.gemini.filemanager.data.model.FileCategory
 import com.gemini.filemanager.ui.components.VideoPlayerDialog
+import com.gemini.filemanager.ui.screens.bookmark.BookmarkScreen
 import com.gemini.filemanager.ui.screens.category.CategoryFileListScreen
 import com.gemini.filemanager.ui.screens.cleaner.StorageCleanerScreen
 import com.gemini.filemanager.ui.screens.duplicate.DuplicateFilesScreen
@@ -576,6 +577,9 @@ fun MainNavigation(initialFiles: List<File> = emptyList()) {
                 },
                 onNavigateStorageExplorer = {
                     navController.navigate("explorer")
+                },
+                onNavigateBookmarks = {
+                    navController.navigate("bookmarks")
                 }
             )
         }
@@ -658,6 +662,12 @@ fun MainNavigation(initialFiles: List<File> = emptyList()) {
                     targetSmbUploadFiles = files
                     navController.navigate("smb")
                 }
+            )
+        }
+
+        composable("bookmarks") {
+            BookmarkScreen(
+                onBack = { navController.popBackStack() }
             )
         }
     }

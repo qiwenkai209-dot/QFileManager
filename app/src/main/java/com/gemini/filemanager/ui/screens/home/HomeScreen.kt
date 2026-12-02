@@ -38,6 +38,7 @@ fun HomeScreen(
     onNavigateCleaner: () -> Unit,
     onNavigateHiddenFiles: () -> Unit = {},
     onNavigateStorageExplorer: () -> Unit = {},
+    onNavigateBookmarks: () -> Unit = {},
     viewModel: HomeViewModel = viewModel()
 ) {
     val state by viewModel.uiState.collectAsState()
@@ -48,6 +49,7 @@ fun HomeScreen(
 
     LaunchedEffect(Unit) {
         viewModel.refreshSmbCount()
+        viewModel.refreshBookmarkCount()
         viewModel.refreshKeepAliveStatus()
     }
 
@@ -110,6 +112,9 @@ fun HomeScreen(
                                 }
                             )
                         }
+                    }
+                    IconButton(onClick = onNavigateBookmarks) {
+                        Icon(Icons.Default.Bookmarks, contentDescription = "网页书签")
                     }
                     IconButton(onClick = { viewModel.loadOverview() }) {
                         Icon(Icons.Default.Refresh, contentDescription = "刷新")
@@ -215,6 +220,16 @@ fun HomeScreen(
                     icon = Icons.Default.FolderShared,
                     accentColor = Color(0xFF3F51B5),
                     onClick = onNavigateSmb
+                )
+            }
+
+            item {
+                FeatureWideCard(
+                    title = "网页书签",
+                    subtitle = "已收藏 ${state.bookmarkCount} 个书签 · 一键内置打开网页或外部浏览器访问",
+                    icon = Icons.Default.Bookmarks,
+                    accentColor = Color(0xFF1E88E5),
+                    onClick = onNavigateBookmarks
                 )
             }
 
