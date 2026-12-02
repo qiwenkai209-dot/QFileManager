@@ -13,6 +13,7 @@ import com.gemini.filemanager.core.smb.SmbConnectionStore
 import com.gemini.filemanager.data.model.DiscoveredDevice
 import com.gemini.filemanager.data.model.FileCategory
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -37,6 +38,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val bookmarkStore = BookmarkStore(application)
     private val _uiState = MutableStateFlow(HomeUiState())
     val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
+    private var overviewJob: Job? = null
 
     val discoveredDevices: StateFlow<List<DiscoveredDevice>> = LocalSendManager.discoveredDevices
     val keepAliveState: StateFlow<KeepAliveUiState> = AppBackgroundKeepAliveManager.uiState
@@ -72,7 +74,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     fun loadOverview() {
         refreshSmbCount()
         refreshBookmarkCount()
-        viewModelScope.launch {
+        overviewJob?.cancel()
+        overviewJob = viewModelScope.launch {
             // 1. 立即获取存储容量（毫秒级直出，绝不受任何扫描影响）
             val overview = withContext(Dispatchers.IO) {
                 FileScanner.getStorageOverview()

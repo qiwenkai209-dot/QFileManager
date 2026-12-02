@@ -563,6 +563,7 @@ private fun BuiltInWebBrowserView(
             webViewRef?.let { wv ->
                 try {
                     wv.stopLoading()
+                    wv.clearHistory()
                     wv.loadUrl("about:blank")
                     wv.onPause()
                     wv.removeAllViews()
@@ -717,8 +718,10 @@ private fun BuiltInWebBrowserView(
                     settings.apply {
                         javaScriptEnabled = true
                         domStorageEnabled = true
+                        cacheMode = WebSettings.LOAD_DEFAULT
                         loadWithOverviewMode = true
                         useWideViewPort = true
+                        setSupportZoom(true)
                         builtInZoomControls = true
                         displayZoomControls = false
                         mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE

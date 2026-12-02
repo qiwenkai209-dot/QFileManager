@@ -39,6 +39,7 @@ import coil.request.ImageRequest
 import com.gemini.filemanager.data.model.FileCategory
 import com.gemini.filemanager.data.model.FileItem
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Semaphore
@@ -52,13 +53,20 @@ import java.util.Locale
  * 限制最大并发数为 2，有效避免多图列表快速滑动时爆 CPU / 内存导致卡死
  */
 object MediaThumbnailCacheManager {
-    // 内存 LruCache：最大缓存 150 张位图
-    private val frameCache = object : LruCache<String, Bitmap>(150) {}
-    private val apkIconCache = object : LruCache<String, Bitmap>(80) {}
-    private val audioCoverCache = object : LruCache<String, Bitmap>(80) {}
+    // 内存 LruCache（按 KB 占用上限控制，彻底防止缩略图过多导致 OOM）
+    private val frameCache = object : LruCache<String, Bitmap>(16 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.allocationByteCount / 1024).coerceAtLeast(1)
+    }
+    private val apkIconCache = object : LruCache<String, Bitmap>(6 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.allocationByteCount / 1024).coerceAtLeast(1)
+    }
+    private val audioCoverCache = object : LruCache<String, Bitmap>(6 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.allocationByteCount / 1024).coerceAtLeast(1)
+    }
 
-    // 并发限流信号量，确保低端机型不卡顿
+    // 并发限流信号量，确保低端机型高速滑动不卡顿、不爆内存
     private val videoExtractSemaphore = Semaphore(2)
+    private val mediaMetadataSemaphore = Semaphore(2)
 
     fun getCachedFrame(key: String): Bitmap? = frameCache.get(key)
     fun putCachedFrame(key: String, bitmap: Bitmap) {
@@ -76,30 +84,26 @@ object MediaThumbnailCacheManager {
     }
 
     /**
-     * 抽取视频几帧用于轮播预览（按 15%, 40%, 65%, 85% 抽取 3~4 帧）
+     * 抽取视频预览帧（精简为最多 2 帧并即时响应滚动取消，兼顾流畅度与轮播效果）
      */
     suspend fun extractVideoCarouselFrames(videoPath: String): List<Bitmap> = withContext(Dispatchers.IO) {
         val file = File(videoPath)
         if (!file.exists() || file.length() <= 0L) return@withContext emptyList()
 
         val cachedFrames = mutableListOf<Bitmap>()
-        var allCached = true
-        for (i in 0 until 4) {
-            val key = "${videoPath}_frame_$i"
-            val cached = getCachedFrame(key)
+        for (i in 0 until 2) {
+            val cached = getCachedFrame("${videoPath}_frame_$i")
             if (cached != null && !cached.isRecycled) {
                 cachedFrames.add(cached)
-            } else {
-                allCached = false
-                break
             }
         }
-        if (allCached && cachedFrames.isNotEmpty()) {
+        if (cachedFrames.isNotEmpty()) {
             return@withContext cachedFrames
         }
 
         // 限流提取
         videoExtractSemaphore.withPermit {
+            if (!currentCoroutineContext().isActive) return@withPermit emptyList()
             val retriever = MediaMetadataRetriever()
             val frames = mutableListOf<Bitmap>()
             try {
@@ -107,13 +111,14 @@ object MediaThumbnailCacheManager {
                 val durStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 val durationMs = durStr?.toLongOrNull() ?: 0L
 
-                val fractions = if (durationMs > 2000L) {
-                    listOf(0.12f, 0.38f, 0.65f, 0.88f)
+                val fractions = if (durationMs > 3000L) {
+                    listOf(0.15f, 0.55f)
                 } else {
                     listOf(0.5f)
                 }
 
                 fractions.forEachIndexed { idx, frac ->
+                    if (!currentCoroutineContext().isActive) return@forEachIndexed
                     val timeUs = if (durationMs > 0L) (durationMs * 1000 * frac).toLong() else -1L
                     val rawBitmap = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
                         try {
@@ -132,7 +137,9 @@ object MediaThumbnailCacheManager {
 
                     if (rawBitmap != null) {
                         val scaled = if (rawBitmap.width > 240 || rawBitmap.height > 240) {
-                            Bitmap.createScaledBitmap(rawBitmap, 180, 180, true)
+                            Bitmap.createScaledBitmap(rawBitmap, 180, 180, true).also {
+                                if (it !== rawBitmap && !rawBitmap.isRecycled) rawBitmap.recycle()
+                            }
                         } else rawBitmap
 
                         val key = "${videoPath}_frame_$idx"
@@ -152,55 +159,65 @@ object MediaThumbnailCacheManager {
     }
 
     /**
-     * 提取音频封面图
+     * 提取音频封面图（带并发限流）
      */
     suspend fun extractAudioCover(audioPath: String): Bitmap? = withContext(Dispatchers.IO) {
         val cached = getCachedAudioCover(audioPath)
         if (cached != null && !cached.isRecycled) return@withContext cached
 
-        val retriever = MediaMetadataRetriever()
-        try {
-            retriever.setDataSource(audioPath)
-            val picBytes = retriever.embeddedPicture
-            if (picBytes != null) {
-                val opts = BitmapFactory.Options().apply {
-                    inJustDecodeBounds = true
-                }
-                BitmapFactory.decodeByteArray(picBytes, 0, picBytes.size, opts)
-                var inSampleSize = 1
-                while (opts.outWidth / inSampleSize > 240 || opts.outHeight / inSampleSize > 240) {
-                    inSampleSize *= 2
-                }
-                val realOpts = BitmapFactory.Options().apply {
-                    this.inSampleSize = inSampleSize
-                }
-                val bmp = BitmapFactory.decodeByteArray(picBytes, 0, picBytes.size, realOpts)
-                if (bmp != null) {
-                    putCachedAudioCover(audioPath, bmp)
-                    return@withContext bmp
-                }
-            }
-        } catch (_: Throwable) {
-        } finally {
+        mediaMetadataSemaphore.withPermit {
+            if (!currentCoroutineContext().isActive) return@withPermit null
+            val recheck = getCachedAudioCover(audioPath)
+            if (recheck != null && !recheck.isRecycled) return@withPermit recheck
+
+            val retriever = MediaMetadataRetriever()
             try {
-                retriever.release()
-            } catch (_: Throwable) {}
+                retriever.setDataSource(audioPath)
+                val picBytes = retriever.embeddedPicture
+                if (picBytes != null) {
+                    val opts = BitmapFactory.Options().apply {
+                        inJustDecodeBounds = true
+                    }
+                    BitmapFactory.decodeByteArray(picBytes, 0, picBytes.size, opts)
+                    var inSampleSize = 1
+                    while (opts.outWidth / inSampleSize > 240 || opts.outHeight / inSampleSize > 240) {
+                        inSampleSize *= 2
+                    }
+                    val realOpts = BitmapFactory.Options().apply {
+                        this.inSampleSize = inSampleSize
+                    }
+                    val bmp = BitmapFactory.decodeByteArray(picBytes, 0, picBytes.size, realOpts)
+                    if (bmp != null) {
+                        putCachedAudioCover(audioPath, bmp)
+                        return@withPermit bmp
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try {
+                    retriever.release()
+                } catch (_: Throwable) {}
+            }
+            null
         }
-        null
     }
 
     /**
-     * 提取 APK 图标
+     * 提取 APK 图标（带并发限流与损坏包空安全防御）
      */
     suspend fun extractApkIcon(context: Context, apkPath: String): Bitmap? = withContext(Dispatchers.IO) {
         val cached = getCachedApkIcon(apkPath)
         if (cached != null && !cached.isRecycled) return@withContext cached
 
-        try {
-            val pm = context.packageManager
-            val info = pm.getPackageArchiveInfo(apkPath, PackageManager.GET_ACTIVITIES)
-            if (info != null) {
-                val appInfo = info.applicationInfo
+        mediaMetadataSemaphore.withPermit {
+            if (!currentCoroutineContext().isActive) return@withPermit null
+            val recheck = getCachedApkIcon(apkPath)
+            if (recheck != null && !recheck.isRecycled) return@withPermit recheck
+
+            try {
+                val pm = context.packageManager
+                val info = pm.getPackageArchiveInfo(apkPath, PackageManager.GET_ACTIVITIES)
+                val appInfo = info?.applicationInfo ?: return@withPermit null
                 appInfo.sourceDir = apkPath
                 appInfo.publicSourceDir = apkPath
                 val drawable = appInfo.loadIcon(pm)
@@ -212,11 +229,11 @@ object MediaThumbnailCacheManager {
                     drawable.setBounds(0, 0, canvas.width, canvas.height)
                     drawable.draw(canvas)
                     putCachedApkIcon(apkPath, bitmap)
-                    return@withContext bitmap
+                    return@withPermit bitmap
                 }
-            }
-        } catch (_: Throwable) {}
-        null
+            } catch (_: Throwable) {}
+            null
+        }
     }
 }
 

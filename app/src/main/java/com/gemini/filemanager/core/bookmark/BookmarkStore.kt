@@ -51,17 +51,30 @@ class BookmarkStore(context: Context) {
     }
 
     fun getBookmarks(): List<BookmarkItem> {
-        val raw = prefs.getString(KEY_BOOKMARKS, null) ?: return emptyList()
-        return try {
-            json.decodeFromString<List<BookmarkItem>>(raw)
-        } catch (_: Exception) {
-            emptyList()
+        cachedBookmarks?.let { return it }
+        synchronized(cacheLock) {
+            cachedBookmarks?.let { return it }
+            val raw = prefs.getString(KEY_BOOKMARKS, null)
+            val decoded = if (raw == null) {
+                emptyList()
+            } else {
+                try {
+                    json.decodeFromString<List<BookmarkItem>>(raw)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            }
+            cachedBookmarks = decoded
+            return decoded
         }
     }
 
     fun saveBookmarks(list: List<BookmarkItem>) {
-        val raw = json.encodeToString(list)
-        prefs.edit().putString(KEY_BOOKMARKS, raw).apply()
+        synchronized(cacheLock) {
+            cachedBookmarks = list
+            val raw = json.encodeToString(list)
+            prefs.edit().putString(KEY_BOOKMARKS, raw).apply()
+        }
     }
 
     fun addOrUpdateBookmark(
@@ -115,6 +128,11 @@ class BookmarkStore(context: Context) {
         private const val PREFS_NAME = "q_bookmark_prefs"
         private const val KEY_BOOKMARKS = "bookmarks_json"
         private const val KEY_INITIALIZED = "initialized_defaults"
+
+        private val cacheLock = Any()
+
+        @Volatile
+        private var cachedBookmarks: List<BookmarkItem>? = null
 
         fun normalizeUrl(raw: String): String {
             val trimmed = raw.trim()

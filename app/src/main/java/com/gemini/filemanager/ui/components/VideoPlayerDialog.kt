@@ -295,6 +295,8 @@ fun VideoPlayerDialog(
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
+            .setReleaseTimeoutMs(300L)
+            .setDetachSurfaceTimeoutMs(200L)
             .build()
     }
 
@@ -605,9 +607,10 @@ fun VideoPlayerDialog(
         }
     }
 
-    // 定时轮询播放进度、缓冲进度、实时拉流速率以及断点保存
+    // 定时轮询播放进度、缓冲进度、实时拉流速率以及断点保存（节流防无效重组与写盘）
     LaunchedEffect(exoPlayer, currentIndex, isDraggingSlider) {
         var tickCount = 0
+        var lastSavedPos = -1L
         while (true) {
             if (!isDraggingSlider) {
                 // 只在有效状态下轮询位置
@@ -619,18 +622,22 @@ fun VideoPlayerDialog(
                 val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
                 val dur = exoPlayer.duration.coerceAtLeast(0L)
                 val buf = exoPlayer.bufferedPosition.coerceAtLeast(0L)
-                currentPositionMs = pos
-                if (dur > 0L) durationMs = dur
-                bufferedPositionMs = buf
-                if (tickCount % 10 == 0 && dur > 0L) {
+                if (currentPositionMs != pos) currentPositionMs = pos
+                if (dur > 0L && durationMs != dur) durationMs = dur
+                if (bufferedPositionMs != buf) bufferedPositionMs = buf
+                if (tickCount % 10 == 0 && dur > 0L && kotlin.math.abs(pos - lastSavedPos) >= 1500L) {
+                    lastSavedPos = pos
                     currentPrepared?.mediaItem?.id?.let { id ->
                         onSaveProgress?.invoke(id, pos, dur)
                     }
                 }
             }
-            streamSpeedBytesPerSec = currentPrepared?.streamToken?.let { token ->
+            val newSpeed = currentPrepared?.streamToken?.let { token ->
                 onGetStreamSpeedBytesPerSec?.invoke(token) ?: 0L
             } ?: 0L
+            if (streamSpeedBytesPerSec != newSpeed) {
+                streamSpeedBytesPerSec = newSpeed
+            }
             tickCount++
             delay(300)
         }

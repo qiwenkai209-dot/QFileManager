@@ -37,7 +37,7 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: QFileManager-v1.0.7-debug
+          name: QFileManager-v1.0.8-debug
           path: app/build/outputs/apk/debug/*.apk
           retention-days: 30
 
@@ -45,22 +45,17 @@ jobs:
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.7-${{ github.run_number }}
-          name: "Q管理 v1.0.7 (Build ${{ github.run_number }})"
+          tag_name: v1.0.8-${{ github.run_number }}
+          name: "Q管理 v1.0.8 (Build ${{ github.run_number }})"
           body: |
             ### 🚀 Q管理 (QFileManager) 自动构建发布
             
             - **Commit**: ${{ github.sha }}
-            - **功能更新 (v1.0.7)**:
-              - 🎬 **播放器体验深度优化**：
-                - 彻底修复播放时快进/快退进度提示浮层不会自动消失的问题
-                - 播放期间保持屏幕常亮，支持滑动手势与可视化滑块调节屏幕亮度（自动记忆并支持恢复默认）
-                - 退出播放界面、按返回键或切后台时立即停止/暂停播放并安全释放资源
-              - 🔌 **手机根目录支持外挂 U 盘设备浏览**：
-                - 自动探测并显示接入的 OTG 外挂 U 盘与移动存储设备，支持一键 SAF 授权挂载与直接浏览
-                - 支持 U 盘内图片预览、音视频在线播放、文件夹创建、重命名、删除及与手机存储互拷
-              - 🔖 **新增网页书签与内置浏览器功能**：
-                - 支持添加/编辑/搜索/删除网页书签，内置 WebView 浏览器可直接打开网页、前进/后退/刷新、一键收藏当前页或调起系统浏览器打开
+            - **性能与稳定性专项优化 (v1.0.8)**:
+              - ⚡ **全盘扫描与分类列表秒开提速**：消除 MediaStore 扫描循环中的冗余磁盘 stat 系统调用，节流流式批量回调并将排序检索移至后台计算线程，大幅提升相册/视频/文档加载与搜索响应速度
+              - 📁 **手机根目录与 U 盘浏览优化**：为目录与外挂存储设备加载增加协程互斥取消机制防止快速切换竞态，子文件夹统计改用轻量文件名列举减少内存分配
+              - 🖼️ **缩略图与大图内存防 OOM 加固**：为 Coil 接入内存/磁盘缓存上限，视频帧/音频封面/APK 图标缓存改为按字节上限管控并增加解码并发限流与损坏包空安全防御
+              - 🎬 **播放器与内置浏览器稳定性升级**：缩短 ExoPlayer 释放与退场超时防止退出卡顿，节流进度轮询与写盘；书签列表接入内存缓存，退出 WebView 时彻底清理历史与视图防泄漏
           files: app/build/outputs/apk/debug/*.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

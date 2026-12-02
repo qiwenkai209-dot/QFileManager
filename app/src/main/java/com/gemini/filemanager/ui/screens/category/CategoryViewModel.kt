@@ -8,7 +8,9 @@ import com.gemini.filemanager.core.file.FileScanner
 import com.gemini.filemanager.core.file.FileUtils
 import com.gemini.filemanager.data.model.FileCategory
 import com.gemini.filemanager.data.model.FileItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -57,6 +59,8 @@ class CategoryViewModel(application: Application) : AndroidViewModel(application
     val uiState: StateFlow<CategoryUiState> = _uiState.asStateFlow()
 
     private var currentCategory: FileCategory = FileCategory.DOCUMENT
+    private var loadJob: Job? = null
+    private var filterJob: Job? = null
 
     fun initCategory(category: FileCategory) {
         currentCategory = category
@@ -82,7 +86,8 @@ class CategoryViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun loadFiles() {
-        viewModelScope.launch {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             val hasExistingData = _uiState.value.files.isNotEmpty()
             if (!hasExistingData) {
                 _uiState.update { it.copy(isLoading = true) }
@@ -96,8 +101,9 @@ class CategoryViewModel(application: Application) : AndroidViewModel(application
                     category = currentCategory,
                     onBatch = { batch ->
                         // 增量流式更新，打开文件夹时持续呈现刚扫描到的内容
+                        val snapshot = _uiState.value
+                        val sorted = applyFilterAndSort(batch, snapshot.searchQuery, snapshot.sortOption)
                         _uiState.update { current ->
-                            val sorted = applyFilterAndSort(batch, current.searchQuery, current.sortOption)
                             current.copy(
                                 files = batch,
                                 filteredFiles = sorted,
@@ -109,8 +115,11 @@ class CategoryViewModel(application: Application) : AndroidViewModel(application
 
                 // 写入缓存并全局重排刷新
                 categoryCache[currentCategory] = fullList
+                val snapshot = _uiState.value
+                val sorted = withContext(Dispatchers.Default) {
+                    applyFilterAndSort(fullList, snapshot.searchQuery, snapshot.sortOption)
+                }
                 _uiState.update { current ->
-                    val sorted = applyFilterAndSort(fullList, current.searchQuery, current.sortOption)
                     current.copy(
                         files = fullList,
                         filteredFiles = sorted,
@@ -118,6 +127,8 @@ class CategoryViewModel(application: Application) : AndroidViewModel(application
                         isRefreshing = false
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _uiState.update { it.copy(isLoading = false, isRefreshing = false) }
             }
@@ -125,20 +136,27 @@ class CategoryViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun onSearchQueryChange(query: String) {
-        _uiState.update {
-            it.copy(
-                searchQuery = query,
-                filteredFiles = applyFilterAndSort(it.files, query, it.sortOption)
-            )
-        }
+        _uiState.update { it.copy(searchQuery = query) }
+        scheduleFilterAndSort()
     }
 
     fun setSortOption(option: SortOption) {
-        _uiState.update {
-            it.copy(
-                sortOption = option,
-                filteredFiles = applyFilterAndSort(it.files, it.searchQuery, option)
-            )
+        _uiState.update { it.copy(sortOption = option) }
+        scheduleFilterAndSort()
+    }
+
+    private fun scheduleFilterAndSort() {
+        filterJob?.cancel()
+        val snapshot = _uiState.value
+        filterJob = viewModelScope.launch(Dispatchers.Default) {
+            val sorted = applyFilterAndSort(snapshot.files, snapshot.searchQuery, snapshot.sortOption)
+            _uiState.update { current ->
+                if (current.searchQuery == snapshot.searchQuery && current.sortOption == snapshot.sortOption) {
+                    current.copy(filteredFiles = sorted)
+                } else {
+                    current
+                }
+            }
         }
     }
 

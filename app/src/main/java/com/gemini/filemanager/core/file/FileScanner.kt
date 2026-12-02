@@ -10,6 +10,8 @@ import android.provider.MediaStore
 import com.gemini.filemanager.data.model.FileCategory
 import com.gemini.filemanager.data.model.FileItem
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
@@ -52,11 +54,10 @@ object FileScanner {
             }
         }
         val sorted = results.sortedByDescending { it.lastModified }
-        onBatch?.invoke(sorted)
         sorted
     }
 
-    private fun scanMediaStore(
+    private suspend fun scanMediaStore(
         context: Context,
         uri: Uri,
         category: FileCategory,
@@ -90,14 +91,32 @@ object FileScanner {
                 val mimeCol = it.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
 
                 var count = 0
+                var lastEmitMs = System.currentTimeMillis()
                 while (it.moveToNext()) {
+                    if (count % 64 == 0) {
+                        currentCoroutineContext().ensureActive()
+                    }
                     val id = it.getLong(idCol)
                     val path = it.getString(dataCol) ?: continue
-                    val physicalFile = File(path)
-                    val name = it.getString(nameCol) ?: physicalFile.name
-                    val fileSize = if (physicalFile.exists() && physicalFile.length() > 0L) physicalFile.length() else it.getLong(sizeCol)
-                    val fileModified = if (physicalFile.exists()) physicalFile.lastModified() else 0L
-                    val actualModified = if (fileModified > 0L) fileModified else (it.getLong(dateCol) * 1000L)
+                    val rawName = it.getString(nameCol)
+                    val name = if (!rawName.isNullOrBlank()) rawName else path.substringAfterLast('/')
+                    val msSize = it.getLong(sizeCol)
+                    val msDate = it.getLong(dateCol)
+
+                    // 仅当 MediaStore 缺少有效大小或修改时间时才回退 File stat()，消除海量文件逐个 stat() 卡顿
+                    var fileSize = msSize
+                    var actualModified = if (msDate > 0L) msDate * 1000L else 0L
+                    if (fileSize <= 0L || actualModified <= 0L) {
+                        val physicalFile = File(path)
+                        if (fileSize <= 0L && physicalFile.exists()) {
+                            fileSize = physicalFile.length()
+                        }
+                        if (actualModified <= 0L && physicalFile.exists()) {
+                            actualModified = physicalFile.lastModified()
+                        }
+                    }
+
+                    val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
                     val mime = it.getString(mimeCol) ?: "*/*"
                     val contentUri = ContentUris.withAppendedId(uri, id)
 
@@ -108,14 +127,18 @@ object FileScanner {
                             size = fileSize,
                             lastModified = actualModified,
                             mimeType = mime,
-                            extension = physicalFile.extension.lowercase(Locale.ROOT),
+                            extension = ext,
                             category = category,
                             uri = contentUri
                         )
                     )
                     count++
-                    if (onBatch != null && count % 30 == 0) {
-                        onBatch(list.toList())
+                    if (onBatch != null) {
+                        val now = System.currentTimeMillis()
+                        if (count == 40 || (count % 200 == 0 && now - lastEmitMs >= 180L)) {
+                            lastEmitMs = now
+                            onBatch(list.toList())
+                        }
                     }
                 }
             }
@@ -135,7 +158,7 @@ object FileScanner {
         "m3u8"
     )
 
-    private fun scanFileSystemForCategory(
+    private suspend fun scanFileSystemForCategory(
         context: Context,
         category: FileCategory,
         onBatch: ((List<FileItem>) -> Unit)? = null
@@ -150,20 +173,23 @@ object FileScanner {
             else -> emptySet()
         }
 
-        scanDirRecursively(root, targetExtensions, list, context, category, onBatch = onBatch)
+        val lastEmitMs = longArrayOf(System.currentTimeMillis())
+        scanDirRecursively(root, targetExtensions, list, context, category, lastEmitMs = lastEmitMs, onBatch = onBatch)
         return list
     }
 
-    private fun scanDirRecursively(
+    private suspend fun scanDirRecursively(
         dir: File,
         targetExtensions: Set<String>,
         results: MutableList<FileItem>,
         context: Context,
         category: FileCategory,
         depth: Int = 0,
+        lastEmitMs: LongArray = longArrayOf(0L),
         onBatch: ((List<FileItem>) -> Unit)? = null
     ) {
         if (depth > 6) return // 深度保护
+        currentCoroutineContext().ensureActive()
         val files = dir.listFiles() ?: return
 
         for (file in files) {
@@ -176,7 +202,7 @@ object FileScanner {
                 if (name.startsWith(".") || isRestrictedAndroidSubdir) {
                     continue
                 }
-                scanDirRecursively(file, targetExtensions, results, context, category, depth + 1, onBatch)
+                scanDirRecursively(file, targetExtensions, results, context, category, depth + 1, lastEmitMs, onBatch)
             } else {
                 val ext = file.extension.lowercase(Locale.ROOT)
                 val isMatch = if (category == FileCategory.OTHER) {
@@ -211,8 +237,12 @@ object FileScanner {
                             versionName = ver
                         )
                     )
-                    if (onBatch != null && results.size % 25 == 0) {
-                        onBatch(results.toList())
+                    if (onBatch != null) {
+                        val now = System.currentTimeMillis()
+                        if (results.size == 20 || (results.size % 60 == 0 && now - lastEmitMs[0] >= 180L)) {
+                            lastEmitMs[0] = now
+                            onBatch(results.toList())
+                        }
                     }
                 }
             }

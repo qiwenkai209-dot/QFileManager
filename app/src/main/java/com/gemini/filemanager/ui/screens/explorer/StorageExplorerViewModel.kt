@@ -14,7 +14,11 @@ import com.gemini.filemanager.data.model.FileCategory
 import com.gemini.filemanager.data.model.FileItem
 import com.gemini.filemanager.ui.screens.category.ClipboardAction
 import com.gemini.filemanager.ui.screens.category.SortOption
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -71,16 +75,22 @@ class StorageExplorerViewModel(application: Application) : AndroidViewModel(appl
     private val _uiState = MutableStateFlow(ExplorerUiState())
     val uiState: StateFlow<ExplorerUiState> = _uiState.asStateFlow()
 
+    private var directoryLoadJob: Job? = null
+    private var deviceScanJob: Job? = null
+    private var filterJob: Job? = null
+
     init {
         refreshStorageDevices()
         openDirectory(primaryRootDirectory)
     }
 
     fun refreshStorageDevices() {
-        viewModelScope.launch(Dispatchers.IO) {
+        deviceScanJob?.cancel()
+        deviceScanJob = viewModelScope.launch(Dispatchers.IO) {
             val ctx = getApplication<Application>()
             val devices = UsbStorageHelper.discoverStorageDevices(ctx)
             val rawUsb = UsbStorageHelper.discoverRawUsbMassStorage(ctx)
+            currentCoroutineContext().ensureActive()
 
             val currentState = _uiState.value
             val activeStillExists = devices.any { it.id == currentState.activeVolumeId }
@@ -335,29 +345,42 @@ class StorageExplorerViewModel(application: Application) : AndroidViewModel(appl
     }
 
     private fun loadCurrentDirectory(dir: File) {
-        viewModelScope.launch(Dispatchers.IO) {
+        directoryLoadJob?.cancel()
+        directoryLoadJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 val subFiles = dir.listFiles()?.toList() ?: emptyList()
-                val items = subFiles.map { f ->
+                val items = ArrayList<FileItem>(subFiles.size)
+                for (index in subFiles.indices) {
+                    if (index % 64 == 0) {
+                        currentCoroutineContext().ensureActive()
+                    }
+                    val f = subFiles[index]
                     val isDir = f.isDirectory
                     val ext = if (isDir) "" else f.extension.lowercase(Locale.ROOT)
                     val cat = if (isDir) FileCategory.DOCUMENT else FileUtils.getCategory(ext)
-                    val subCount = if (isDir) (f.listFiles()?.size ?: 0) else 0
+                    // 使用 f.list()?.size 避免为每个子目录创建大量临时 File 对象
+                    val subCount = if (isDir) (f.list()?.size ?: 0) else 0
 
-                    FileItem(
-                        path = f.absolutePath,
-                        name = f.name,
-                        size = if (isDir) subCount.toLong() else f.length(),
-                        lastModified = f.lastModified(),
-                        isDirectory = isDir,
-                        mimeType = if (isDir) "resource/folder" else FileUtils.getMimeType(f),
-                        extension = ext,
-                        category = cat,
-                        uri = Uri.fromFile(f)
+                    items.add(
+                        FileItem(
+                            path = f.absolutePath,
+                            name = f.name,
+                            size = if (isDir) subCount.toLong() else f.length(),
+                            lastModified = f.lastModified(),
+                            isDirectory = isDir,
+                            mimeType = if (isDir) "resource/folder" else FileUtils.getMimeType(f),
+                            extension = ext,
+                            category = cat,
+                            uri = Uri.fromFile(f)
+                        )
                     )
                 }
 
-                val sorted = applyFilterAndSort(items, _uiState.value.searchQuery, _uiState.value.sortOption)
+                currentCoroutineContext().ensureActive()
+                val snapshot = _uiState.value
+                val sorted = withContext(Dispatchers.Default) {
+                    applyFilterAndSort(items, snapshot.searchQuery, snapshot.sortOption)
+                }
 
                 _uiState.update {
                     it.copy(
@@ -366,6 +389,8 @@ class StorageExplorerViewModel(application: Application) : AndroidViewModel(appl
                         isLoading = false
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
@@ -378,7 +403,8 @@ class StorageExplorerViewModel(application: Application) : AndroidViewModel(appl
     }
 
     private fun loadSafCurrentTop() {
-        viewModelScope.launch(Dispatchers.IO) {
+        directoryLoadJob?.cancel()
+        directoryLoadJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 val docDir = safDocStack.lastOrNull()
                 if (docDir == null || !docDir.exists()) {
@@ -394,9 +420,14 @@ class StorageExplorerViewModel(application: Application) : AndroidViewModel(appl
                 }
 
                 val children = docDir.listFiles().toList()
-                val childMap = mutableMapOf<String, DocumentFile>()
-                val items = children.mapNotNull { doc ->
-                    val name = doc.name ?: return@mapNotNull null
+                val childMap = HashMap<String, DocumentFile>(children.size)
+                val items = ArrayList<FileItem>(children.size)
+                for (index in children.indices) {
+                    if (index % 32 == 0) {
+                        currentCoroutineContext().ensureActive()
+                    }
+                    val doc = children[index]
+                    val name = doc.name ?: continue
                     val key = doc.uri.toString()
                     childMap[key] = doc
                     val isDir = doc.isDirectory
@@ -408,21 +439,27 @@ class StorageExplorerViewModel(application: Application) : AndroidViewModel(appl
                         doc.type ?: FileUtils.getMimeType(File(name))
                     }
 
-                    FileItem(
-                        path = key,
-                        name = name,
-                        size = if (isDir) 0L else doc.length(),
-                        lastModified = doc.lastModified(),
-                        isDirectory = isDir,
-                        mimeType = mime,
-                        extension = ext,
-                        category = cat,
-                        uri = doc.uri
+                    items.add(
+                        FileItem(
+                            path = key,
+                            name = name,
+                            size = if (isDir) 0L else doc.length(),
+                            lastModified = doc.lastModified(),
+                            isDirectory = isDir,
+                            mimeType = mime,
+                            extension = ext,
+                            category = cat,
+                            uri = doc.uri
+                        )
                     )
                 }
 
+                currentCoroutineContext().ensureActive()
                 currentSafChildrenByPath = childMap
-                val sorted = applyFilterAndSort(items, _uiState.value.searchQuery, _uiState.value.sortOption)
+                val snapshot = _uiState.value
+                val sorted = withContext(Dispatchers.Default) {
+                    applyFilterAndSort(items, snapshot.searchQuery, snapshot.sortOption)
+                }
                 _uiState.update {
                     it.copy(
                         files = items,
@@ -431,6 +468,8 @@ class StorageExplorerViewModel(application: Application) : AndroidViewModel(appl
                         errorMessage = null
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
@@ -443,20 +482,27 @@ class StorageExplorerViewModel(application: Application) : AndroidViewModel(appl
     }
 
     fun onSearchQueryChange(query: String) {
-        _uiState.update {
-            it.copy(
-                searchQuery = query,
-                filteredFiles = applyFilterAndSort(it.files, query, it.sortOption)
-            )
-        }
+        _uiState.update { it.copy(searchQuery = query) }
+        scheduleFilterAndSort()
     }
 
     fun setSortOption(sort: SortOption) {
-        _uiState.update {
-            it.copy(
-                sortOption = sort,
-                filteredFiles = applyFilterAndSort(it.files, it.searchQuery, sort)
-            )
+        _uiState.update { it.copy(sortOption = sort) }
+        scheduleFilterAndSort()
+    }
+
+    private fun scheduleFilterAndSort() {
+        filterJob?.cancel()
+        val snapshot = _uiState.value
+        filterJob = viewModelScope.launch(Dispatchers.Default) {
+            val sorted = applyFilterAndSort(snapshot.files, snapshot.searchQuery, snapshot.sortOption)
+            _uiState.update { current ->
+                if (current.searchQuery == snapshot.searchQuery && current.sortOption == snapshot.sortOption) {
+                    current.copy(filteredFiles = sorted)
+                } else {
+                    current
+                }
+            }
         }
     }
 
@@ -768,7 +814,6 @@ class StorageExplorerViewModel(application: Application) : AndroidViewModel(appl
     }
 
     fun createNewFolder(folderName: String, onResult: (Boolean, String?) -> Unit) {
-        val ctx = getApplication<Application>()
         viewModelScope.launch(Dispatchers.IO) {
             val trimmed = folderName.trim()
             if (trimmed.isBlank()) {
