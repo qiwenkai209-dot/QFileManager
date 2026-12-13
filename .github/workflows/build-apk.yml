@@ -37,7 +37,7 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: QFileManager-v1.0.8-debug
+          name: QFileManager-v1.0.9-debug
           path: app/build/outputs/apk/debug/*.apk
           retention-days: 30
 
@@ -45,17 +45,21 @@ jobs:
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.8-${{ github.run_number }}
-          name: "Q管理 v1.0.8 (Build ${{ github.run_number }})"
+          tag_name: v1.0.9-${{ github.run_number }}
+          name: "Q管理 v1.0.9 (Build ${{ github.run_number }})"
           body: |
             ### 🚀 Q管理 (QFileManager) 自动构建发布
             
             - **Commit**: ${{ github.sha }}
-            - **性能与稳定性专项优化 (v1.0.8)**:
-              - ⚡ **全盘扫描与分类列表秒开提速**：消除 MediaStore 扫描循环中的冗余磁盘 stat 系统调用，节流流式批量回调并将排序检索移至后台计算线程，大幅提升相册/视频/文档加载与搜索响应速度
-              - 📁 **手机根目录与 U 盘浏览优化**：为目录与外挂存储设备加载增加协程互斥取消机制防止快速切换竞态，子文件夹统计改用轻量文件名列举减少内存分配
-              - 🖼️ **缩略图与大图内存防 OOM 加固**：为 Coil 接入内存/磁盘缓存上限，视频帧/音频封面/APK 图标缓存改为按字节上限管控并增加解码并发限流与损坏包空安全防御
-              - 🎬 **播放器与内置浏览器稳定性升级**：缩短 ExoPlayer 释放与退场超时防止退出卡顿，节流进度轮询与写盘；书签列表接入内存缓存，退出 WebView 时彻底清理历史与视图防泄漏
+            - **功能与稳定性更新 (v1.0.9)**:
+              - 🌐 **彻底修复 SMB 在线播片快进断传问题**：
+                - 修复快进跳跃时预读队列拥塞读取锁导致超时及 `CancellationException` 误伤前台播放的问题
+                - 修复未达文件末尾提前返回 EOF 导致播放器提前停播断流的漏洞，升级 3 次自动重连退避与 256KB 精细分块缓存
+                - 为播放器增加 SMB 瞬断自动续播重连恢复机制，快进拖拽更稳定
+              - ⬇️ **网页浏览新增下载按钮与资源嗅探中心**：
+                - 浏览器底栏新增「下载」按钮，支持直链下载、网页资源（视频/音频/文件/图片）自动嗅探一键下载、长按网页元素下载及系统下载器双通道下载
+              - 🛡️ **内置浏览器多层广告屏蔽**：
+                - 拦截常见广告联盟域名与跟踪脚本请求、拦截流氓 App 强制唤醒跳转、过滤广告自动弹窗并注入页面广告元素隐藏样式（支持顶部盾牌开关与实时拦截计数）
           files: app/build/outputs/apk/debug/*.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

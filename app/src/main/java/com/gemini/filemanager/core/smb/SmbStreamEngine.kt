@@ -141,32 +141,49 @@ internal class JcifsSmbChunkSource(
         synchronized(ioLock) {
             if (closed) throw IOException("SMB stream source closed")
             var lastError: Exception? = null
-            for (attempt in 0..1) {
+            for (attempt in 0..2) {
                 try {
                     ensureOpenLocked()
+                    val fileLen = cachedTotalSize
+                    val expectedEnd = if (fileLen > 0L) minOf(offset + length, fileLen) else (offset + length)
+                    val targetRead = (expectedEnd - offset).toInt().coerceAtLeast(0)
+                    if (targetRead == 0) return ByteArray(0)
+
                     val activeRaf = raf ?: throw IOException("无法打开 SMB 随机读句柄")
                     if (cursorOffset != offset) {
                         activeRaf.seek(offset)
                         cursorOffset = offset
                     }
 
-                    val buffer = ByteArray(length)
+                    val buffer = ByteArray(targetRead)
                     var totalRead = 0
-                    while (totalRead < length) {
+                    while (totalRead < targetRead) {
                         if (closed) throw IOException("SMB stream source closed")
-                        val n = activeRaf.read(buffer, totalRead, length - totalRead)
+                        val n = activeRaf.read(buffer, totalRead, targetRead - totalRead)
                         if (n <= 0) break
                         totalRead += n
                         cursorOffset += n
                     }
+
+                    // 关键断传修复：未到达真实文件末尾却提前读不到字节，说明 SMB 连接/句柄已断开，抛异常触发自动重连而非返回截断块误导播放器结束
+                    if (totalRead < targetRead && (fileLen <= 0L || offset + totalRead < fileLen)) {
+                        throw IOException("SMB 读取提前结束 (offset=$offset, read=$totalRead/$targetRead, fileLen=$fileLen)")
+                    }
+
                     lastIoAtMs = System.currentTimeMillis()
-                    return if (totalRead == length) buffer else buffer.copyOf(totalRead)
+                    return if (totalRead == buffer.size) buffer else buffer.copyOf(totalRead)
                 } catch (e: Exception) {
                     lastError = e
                     closeHandlesLocked()
-                    val canRetry = attempt == 0 && !closed && isRecoverableStreamError(e)
+                    val canRetry = attempt < 2 && !closed && isRecoverableStreamError(e)
                     if (canRetry) {
                         onTransportFailure()
+                        try {
+                            Thread.sleep(if (attempt == 0) 80L else 220L)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            break
+                        }
                     } else {
                         break
                     }
@@ -275,6 +292,8 @@ internal class SmbBufferedStreamSession(
     private val speedMeter = SlidingSpeedMeter()
     private val closed = AtomicBoolean(false)
     private val latestRequestedChunk = AtomicLong(0L)
+    private val seekGeneration = AtomicLong(0L)
+    private val pendingForegroundCount = AtomicInteger(0)
     @Volatile
     var lastAccessAtMs: Long = System.currentTimeMillis()
         private set
@@ -283,6 +302,15 @@ internal class SmbBufferedStreamSession(
         get() = source.totalSize
 
     fun currentSpeedBytesPerSec(): Long = speedMeter.getBytesPerSecond()
+
+    fun notifySeekPosition(offset: Long) {
+        if (offset < 0L) return
+        val newChunk = offset / chunkSize
+        val oldChunk = latestRequestedChunk.getAndSet(newChunk)
+        if (abs(newChunk - oldChunk) > prefetchAheadChunks + 2) {
+            seekGeneration.incrementAndGet()
+        }
+    }
 
     fun readAt(offset: Long, outBuffer: ByteArray, outOffset: Int, length: Int): Int {
         if (closed.get()) throw IOException("SMB stream session closed")
@@ -293,16 +321,25 @@ internal class SmbBufferedStreamSession(
         lastAccessAtMs = System.currentTimeMillis()
         val chunkIndex = offset / chunkSize
         val inChunkOffset = (offset % chunkSize).toInt()
-        latestRequestedChunk.set(chunkIndex)
+        val prevChunk = latestRequestedChunk.getAndSet(chunkIndex)
+        if (chunkIndex < prevChunk || chunkIndex - prevChunk > prefetchAheadChunks + 2) {
+            // 发生快进/快退跳转，立即淘汰旧位置的后台预读队列避免阻塞主读取锁
+            seekGeneration.incrementAndGet()
+        }
 
-        val chunkData = getChunk(chunkIndex, isPrefetch = false)
+        pendingForegroundCount.incrementAndGet()
+        val chunkData = try {
+            getChunk(chunkIndex, isPrefetch = false, expectedGeneration = seekGeneration.get())
+        } finally {
+            pendingForegroundCount.decrementAndGet()
+        }
         if (inChunkOffset >= chunkData.size) return -1
 
         val available = chunkData.size - inChunkOffset
         val toCopy = minOf(length, available)
         System.arraycopy(chunkData, inChunkOffset, outBuffer, outOffset, toCopy)
 
-        schedulePrefetch(chunkIndex + 1, fileSize)
+        schedulePrefetch(chunkIndex + 1, fileSize, seekGeneration.get())
         return toCopy
     }
 
@@ -327,73 +364,98 @@ internal class SmbBufferedStreamSession(
         source.close()
     }
 
-    private fun getChunk(chunkIndex: Long, isPrefetch: Boolean): ByteArray {
-        if (closed.get()) throw IOException("SMB stream session closed")
+    private fun getChunk(chunkIndex: Long, isPrefetch: Boolean, expectedGeneration: Long): ByteArray {
+        repeat(2) { attempt ->
+            if (closed.get()) throw IOException("SMB stream session closed")
 
-        synchronized(cacheLock) {
-            chunkCache[chunkIndex]?.let { return it }
-        }
-
-        if (isPrefetch && abs(chunkIndex - latestRequestedChunk.get()) > prefetchAheadChunks + 2) {
-            throw CancellationException("Stale prefetch skipped for chunk $chunkIndex")
-        }
-
-        inFlight[chunkIndex]?.let { existing ->
-            return awaitFuture(existing)
-        }
-
-        val created = CompletableFuture<ByteArray>()
-        val raced = inFlight.putIfAbsent(chunkIndex, created)
-        if (raced != null) {
-            return awaitFuture(raced)
-        }
-
-        try {
             synchronized(cacheLock) {
-                chunkCache[chunkIndex]?.let { cached ->
-                    created.complete(cached)
-                    return cached
-                }
-            }
-            if (isPrefetch && abs(chunkIndex - latestRequestedChunk.get()) > prefetchAheadChunks + 2) {
-                val cancelEx = CancellationException("Stale prefetch skipped for chunk $chunkIndex")
-                created.completeExceptionally(cancelEx)
-                throw cancelEx
+                chunkCache[chunkIndex]?.let { return it }
             }
 
-            val fileSize = totalSize
-            val chunkStart = chunkIndex * chunkSize.toLong()
-            if (chunkStart >= fileSize) {
-                val empty = ByteArray(0)
-                created.complete(empty)
-                return empty
-            }
-            val expectedLen = minOf(chunkSize.toLong(), fileSize - chunkStart).toInt()
-            val loaded = source.readChunk(chunkStart, expectedLen)
-            if (!closed.get() && loaded.isNotEmpty()) {
-                synchronized(cacheLock) {
-                    chunkCache[chunkIndex] = loaded
+            if (isPrefetch) {
+                if (expectedGeneration != seekGeneration.get() ||
+                    pendingForegroundCount.get() > 0 ||
+                    abs(chunkIndex - latestRequestedChunk.get()) > prefetchAheadChunks + 2
+                ) {
+                    throw CancellationException("Stale prefetch skipped for chunk $chunkIndex")
                 }
-                speedMeter.record(loaded.size.toLong())
             }
-            created.complete(loaded)
-            return loaded
-        } catch (t: Throwable) {
-            created.completeExceptionally(t)
-            if (t is IOException) throw t
-            if (t is CancellationException) throw t
-            throw IOException(t.message ?: "SMB stream chunk load failed", t)
-        } finally {
-            inFlight.remove(chunkIndex, created)
+
+            val existing = inFlight[chunkIndex]
+            if (existing != null) {
+                try {
+                    return awaitFuture(existing)
+                } catch (e: CancellationException) {
+                    if (isPrefetch || closed.get() || attempt > 0) throw e
+                    // 预读任务中途让路取消时，前台请求不得连带失败，立即转为前台重新接管读取
+                    return@repeat
+                }
+            }
+
+            val created = CompletableFuture<ByteArray>()
+            val raced = inFlight.putIfAbsent(chunkIndex, created)
+            if (raced != null) {
+                try {
+                    return awaitFuture(raced)
+                } catch (e: CancellationException) {
+                    if (isPrefetch || closed.get() || attempt > 0) throw e
+                    return@repeat
+                }
+            }
+
+            try {
+                synchronized(cacheLock) {
+                    chunkCache[chunkIndex]?.let { cached ->
+                        created.complete(cached)
+                        return cached
+                    }
+                }
+                if (isPrefetch && (
+                        expectedGeneration != seekGeneration.get() ||
+                        pendingForegroundCount.get() > 0 ||
+                        abs(chunkIndex - latestRequestedChunk.get()) > prefetchAheadChunks + 2
+                    )
+                ) {
+                    val cancelEx = CancellationException("Stale prefetch skipped for chunk $chunkIndex")
+                    created.completeExceptionally(cancelEx)
+                    throw cancelEx
+                }
+
+                val fileSize = totalSize
+                val chunkStart = chunkIndex * chunkSize.toLong()
+                if (chunkStart >= fileSize) {
+                    val empty = ByteArray(0)
+                    created.complete(empty)
+                    return empty
+                }
+                val expectedLen = minOf(chunkSize.toLong(), fileSize - chunkStart).toInt()
+                val loaded = source.readChunk(chunkStart, expectedLen)
+                if (!closed.get() && loaded.isNotEmpty()) {
+                    synchronized(cacheLock) {
+                        chunkCache[chunkIndex] = loaded
+                    }
+                    speedMeter.record(loaded.size.toLong())
+                }
+                created.complete(loaded)
+                return loaded
+            } catch (t: Throwable) {
+                created.completeExceptionally(t)
+                if (t is IOException) throw t
+                if (t is CancellationException) throw t
+                throw IOException(t.message ?: "SMB stream chunk load failed", t)
+            } finally {
+                inFlight.remove(chunkIndex, created)
+            }
         }
+        throw IOException("SMB chunk load failed after retry (chunk=$chunkIndex)")
     }
 
     private fun awaitFuture(future: CompletableFuture<ByteArray>): ByteArray {
         return try {
-            future.get(8, TimeUnit.SECONDS)
+            future.get(18, TimeUnit.SECONDS)
         } catch (e: TimeoutException) {
             future.cancel(true)
-            throw IOException("SMB 分块读取超时 (8秒服务端无响应)", e)
+            throw IOException("SMB 分块读取超时 (18秒服务端无响应)", e)
         } catch (e: ExecutionException) {
             val cause = e.cause
             when (cause) {
@@ -407,7 +469,7 @@ internal class SmbBufferedStreamSession(
         }
     }
 
-    private fun schedulePrefetch(firstAheadChunk: Long, fileSize: Long) {
+    private fun schedulePrefetch(firstAheadChunk: Long, fileSize: Long, generation: Long) {
         if (closed.get() || prefetchAheadChunks <= 0) return
         val maxChunkIndex = ((fileSize - 1L).coerceAtLeast(0L)) / chunkSize
         for (delta in 0 until prefetchAheadChunks) {
@@ -417,9 +479,11 @@ internal class SmbBufferedStreamSession(
             if (alreadyCached || inFlight.containsKey(targetChunk)) continue
             try {
                 prefetchExecutor.execute {
-                    if (closed.get()) return@execute
+                    if (closed.get() || generation != seekGeneration.get() || pendingForegroundCount.get() > 0) {
+                        return@execute
+                    }
                     try {
-                        getChunk(targetChunk, isPrefetch = true)
+                        getChunk(targetChunk, isPrefetch = true, expectedGeneration = generation)
                     } catch (_: CancellationException) {
                     } catch (_: Exception) {
                     }
@@ -468,8 +532,8 @@ internal class SmbBufferedStreamSession(
     }
 
     companion object {
-        const val DEFAULT_CHUNK_SIZE = 512 * 1024
-        const val DEFAULT_MAX_CACHED_CHUNKS = 16
+        const val DEFAULT_CHUNK_SIZE = 256 * 1024
+        const val DEFAULT_MAX_CACHED_CHUNKS = 32
         const val DEFAULT_PREFETCH_AHEAD_CHUNKS = 3
     }
 }
@@ -673,6 +737,7 @@ class SmbExoDataSource : BaseDataSource(/* isNetwork = */ true) {
 
         activeSession = session
         readPosition = dataSpec.position
+        session.notifySeekPosition(readPosition)
         val available = totalSize - dataSpec.position
         bytesRemaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
             minOf(dataSpec.length, available)
@@ -699,6 +764,10 @@ class SmbExoDataSource : BaseDataSource(/* isNetwork = */ true) {
 
         val readBytes = session.readAt(readPosition, buffer, offset, toRead)
         if (readBytes <= 0) {
+            val fileTotal = runCatching { session.totalSize }.getOrDefault(-1L)
+            if (fileTotal > 0L && readPosition < fileTotal) {
+                throw DataSourceException(PlaybackException.ERROR_CODE_IO_UNSPECIFIED)
+            }
             return C.RESULT_END_OF_INPUT
         }
 

@@ -301,6 +301,7 @@ fun VideoPlayerDialog(
     }
 
     var retryNonce by remember { mutableIntStateOf(0) }
+    var smbAutoRecoveryCount by remember { mutableIntStateOf(0) }
 
     fun saveCurrentPositionNow() {
         val prepared = currentPrepared ?: return
@@ -359,6 +360,7 @@ fun VideoPlayerDialog(
     LaunchedEffect(currentIndex, retryNonce) {
         saveCurrentPositionNow()
         val targetItem = dynamicQueue[currentIndex]
+        smbAutoRecoveryCount = 0
         isPreparingSource = true
         isBuffering = true
         playerErrorMessage = null
@@ -470,6 +472,7 @@ fun VideoPlayerDialog(
                     Player.STATE_READY -> {
                         isBuffering = false
                         playerErrorMessage = null
+                        smbAutoRecoveryCount = 0
                         val d = exoPlayer.duration
                         if (d > 0L) durationMs = d
                     }
@@ -519,6 +522,21 @@ fun VideoPlayerDialog(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                val isSmbStream = currentPrepared?.mediaItem?.directUri?.scheme.equals("smbstream", ignoreCase = true)
+                val isRecoverableIoError = error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
+                if (isSmbStream && isRecoverableIoError && smbAutoRecoveryCount < 2 && !isDisposed) {
+                    smbAutoRecoveryCount++
+                    val resumeAt = currentPositionMs.coerceAtLeast(exoPlayer.currentPosition).coerceAtLeast(0L)
+                    isBuffering = true
+                    playerErrorMessage = null
+                    exoPlayer.seekTo(resumeAt)
+                    exoPlayer.prepare()
+                    exoPlayer.playWhenReady = true
+                    return
+                }
                 isBuffering = false
                 isPlaying = false
                 playerErrorMessage = formatPlayerError(error)

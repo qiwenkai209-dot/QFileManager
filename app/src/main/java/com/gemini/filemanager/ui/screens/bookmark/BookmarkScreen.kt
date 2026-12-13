@@ -7,9 +7,13 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.Message
 import android.view.ViewGroup
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -46,8 +50,17 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.gemini.filemanager.core.bookmark.AdBlocker
 import com.gemini.filemanager.core.bookmark.BookmarkStore
+import com.gemini.filemanager.core.bookmark.SniffedWebResource
+import com.gemini.filemanager.core.bookmark.WebDownloadHelper
+import com.gemini.filemanager.core.bookmark.WebDownloadStatus
+import com.gemini.filemanager.core.bookmark.WebDownloadTask
+import com.gemini.filemanager.core.file.FileUtils
 import com.gemini.filemanager.data.model.BookmarkItem
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -519,6 +532,8 @@ private fun BuiltInWebBrowserView(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
     var currentUrl by remember(initialUrl) { mutableStateOf(BookmarkStore.normalizeUrl(initialUrl)) }
     var pageTitle by remember { mutableStateOf("加载中...") }
@@ -529,9 +544,57 @@ private fun BuiltInWebBrowserView(
     var showUrlEditDialog by remember { mutableStateOf(false) }
     var urlEditInput by remember { mutableStateOf(currentUrl) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var webUserAgent by remember { mutableStateOf<String?>(null) }
+
+    // 广告拦截状态
+    var adBlockEnabled by remember { mutableStateOf(true) }
+    val adBlockEnabledState by rememberUpdatedState(adBlockEnabled)
+    var blockedAdsCount by remember { mutableIntStateOf(0) }
+
+    // 网页下载中心状态
+    val downloadTasks by WebDownloadHelper.tasks.collectAsState()
+    var showDownloadSheet by remember { mutableStateOf(false) }
+    var sniffedResources by remember { mutableStateOf<List<SniffedWebResource>>(emptyList()) }
+    var isSniffing by remember { mutableStateOf(false) }
+    var pendingDownloadUrl by remember { mutableStateOf<PendingDownloadRequest?>(null) }
 
     var existingBookmark by remember(currentUrl) {
         mutableStateOf(store.findByUrl(currentUrl))
+    }
+
+    fun startInAppDownload(
+        targetUrl: String,
+        suggestedName: String? = null,
+        contentDisposition: String? = null,
+        mimeType: String? = null
+    ) {
+        Toast.makeText(context, "开始下载到 Download/QFileManager...", Toast.LENGTH_SHORT).show()
+        scope.launch {
+            val result = WebDownloadHelper.downloadInApp(
+                context = context,
+                url = targetUrl,
+                suggestedFileName = suggestedName,
+                contentDisposition = contentDisposition,
+                mimeType = mimeType,
+                userAgent = webUserAgent,
+                refererUrl = currentUrl
+            )
+            if (result.status == WebDownloadStatus.COMPLETED) {
+                Toast.makeText(context, "下载完成：${result.fileName}", Toast.LENGTH_LONG).show()
+            } else {
+                Toast.makeText(context, "下载失败：${result.errorMessage ?: "请尝试系统下载器"}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun openDownloadPanel() {
+        showDownloadSheet = true
+        val wv = webViewRef ?: return
+        isSniffing = true
+        wv.evaluateJavascript(WebDownloadHelper.SNIFF_MEDIA_LINKS_JS) { rawJson ->
+            isSniffing = false
+            sniffedResources = parseSniffedResources(rawJson)
+        }
     }
 
     BackHandler {
@@ -610,6 +673,49 @@ private fun BuiltInWebBrowserView(
                         }
                     },
                     actions = {
+                        // 广告拦截盾牌开关与计数
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable {
+                                    adBlockEnabled = !adBlockEnabled
+                                    Toast.makeText(
+                                        context,
+                                        if (adBlockEnabled) "已开启广告拦截" else "已暂停广告拦截",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    webViewRef?.reload()
+                                },
+                            color = if (adBlockEnabled) {
+                                Color(0xFF00897B).copy(alpha = 0.14f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant
+                            },
+                            shape = RoundedCornerShape(50)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Shield,
+                                    contentDescription = "广告拦截",
+                                    tint = if (adBlockEnabled) Color(0xFF00897B) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = if (adBlockEnabled) {
+                                        if (blockedAdsCount > 0) "已拦截 $blockedAdsCount" else "去广告"
+                                    } else {
+                                        "未屏蔽"
+                                    },
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (adBlockEnabled) Color(0xFF00897B) else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                         IconButton(
                             onClick = {
                                 val found = store.findByUrl(currentUrl)
@@ -701,6 +807,21 @@ private fun BuiltInWebBrowserView(
                     }) {
                         Icon(Icons.Default.ContentCopy, contentDescription = "复制网址")
                     }
+                    val activeDownloadCount = downloadTasks.count { it.status == WebDownloadStatus.DOWNLOADING }
+                    Box(contentAlignment = Alignment.TopEnd) {
+                        IconButton(onClick = { openDownloadPanel() }) {
+                            Icon(
+                                imageVector = Icons.Default.Download,
+                                contentDescription = "下载管理",
+                                tint = if (activeDownloadCount > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        if (activeDownloadCount > 0) {
+                            Badge(modifier = Modifier.padding(top = 4.dp, end = 4.dp)) {
+                                Text("$activeDownloadCount", fontSize = 9.sp)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -724,9 +845,27 @@ private fun BuiltInWebBrowserView(
                         setSupportZoom(true)
                         builtInZoomControls = true
                         displayZoomControls = false
+                        setSupportMultipleWindows(true)
+                        javaScriptCanOpenWindowsAutomatically = false
                         mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                     }
+                    webUserAgent = settings.userAgentString
+
                     webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): WebResourceResponse? {
+                            if (adBlockEnabledState && request != null) {
+                                val reqUrl = request.url?.toString()
+                                if (AdBlocker.shouldBlockRequest(reqUrl, request.isForMainFrame)) {
+                                    mainHandler.post { blockedAdsCount++ }
+                                    return AdBlocker.emptyBlockedResponse()
+                                }
+                            }
+                            return super.shouldInterceptRequest(view, request)
+                        }
+
                         override fun shouldOverrideUrlLoading(
                             view: WebView?,
                             request: WebResourceRequest?
@@ -734,7 +873,18 @@ private fun BuiltInWebBrowserView(
                             val reqUri = request?.url ?: return false
                             val scheme = reqUri.scheme?.lowercase() ?: return false
                             if (scheme == "http" || scheme == "https") {
+                                if (adBlockEnabledState && AdBlocker.isAdHost(reqUri.host)) {
+                                    mainHandler.post { blockedAdsCount++ }
+                                    return true
+                                }
                                 return false
+                            }
+                            if (adBlockEnabledState && AdBlocker.isBlockedAppScheme(scheme)) {
+                                mainHandler.post {
+                                    blockedAdsCount++
+                                    Toast.makeText(ctx, "已拦截第三方广告跳转 ($scheme)", Toast.LENGTH_SHORT).show()
+                                }
+                                return true
                             }
                             return try {
                                 ctx.startActivity(Intent(Intent.ACTION_VIEW, reqUri).apply {
@@ -765,8 +915,12 @@ private fun BuiltInWebBrowserView(
                             view?.title?.takeIf { it.isNotBlank() }?.let { pageTitle = it }
                             canGoBack = view?.canGoBack() == true
                             canGoForward = view?.canGoForward() == true
+                            if (adBlockEnabledState) {
+                                view?.evaluateJavascript(AdBlocker.INJECT_AD_CLEANUP_JS, null)
+                            }
                         }
                     }
+
                     webChromeClient = object : WebChromeClient() {
                         override fun onProgressChanged(view: WebView?, newProgress: Int) {
                             loadProgress = newProgress
@@ -778,9 +932,57 @@ private fun BuiltInWebBrowserView(
                                 pageTitle = title
                             }
                         }
+
+                        override fun onCreateWindow(
+                            view: WebView?,
+                            isDialog: Boolean,
+                            isUserGesture: Boolean,
+                            resultMsg: Message?
+                        ): Boolean {
+                            if (adBlockEnabledState && !isUserGesture) {
+                                mainHandler.post { blockedAdsCount++ }
+                                return false
+                            }
+                            val targetUrl = view?.hitTestResult?.extra
+                            if (!targetUrl.isNullOrBlank()) {
+                                if (adBlockEnabledState && AdBlocker.shouldBlockRequest(targetUrl, false)) {
+                                    mainHandler.post { blockedAdsCount++ }
+                                    return false
+                                }
+                                view.loadUrl(targetUrl)
+                            }
+                            return false
+                        }
                     }
-                    setDownloadListener { url, _, _, _, _ ->
-                        openUrlInExternalBrowser(ctx, url)
+
+                    setOnLongClickListener { v ->
+                        val hit = (v as? WebView)?.hitTestResult
+                        val extra = hit?.extra
+                        if (!extra.isNullOrBlank() && (
+                                hit.type == WebView.HitTestResult.IMAGE_TYPE ||
+                                hit.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE ||
+                                hit.type == WebView.HitTestResult.SRC_ANCHOR_TYPE
+                            )
+                        ) {
+                            pendingDownloadUrl = PendingDownloadRequest(
+                                url = extra,
+                                fileName = WebDownloadHelper.resolveSafeFileName(extra),
+                                mimeType = if (hit.type == WebView.HitTestResult.IMAGE_TYPE) "image/*" else "*/*"
+                            )
+                            true
+                        } else {
+                            false
+                        }
+                    }
+
+                    setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+                        webUserAgent = userAgent
+                        pendingDownloadUrl = PendingDownloadRequest(
+                            url = url,
+                            fileName = WebDownloadHelper.resolveSafeFileName(url, contentDisposition, mimetype),
+                            contentDisposition = contentDisposition,
+                            mimeType = mimetype
+                        )
                     }
                     loadUrl(currentUrl)
                     webViewRef = this
@@ -823,6 +1025,371 @@ private fun BuiltInWebBrowserView(
             }
         )
     }
+
+    pendingDownloadUrl?.let { req ->
+        AlertDialog(
+            onDismissRequest = { pendingDownloadUrl = null },
+            title = { Text("下载网页文件") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = req.fileName,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = req.url,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "文件将保存至手机「Download/QFileManager」目录",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    startInAppDownload(
+                        targetUrl = req.url,
+                        suggestedName = req.fileName,
+                        contentDisposition = req.contentDisposition,
+                        mimeType = req.mimeType
+                    )
+                    pendingDownloadUrl = null
+                    showDownloadSheet = true
+                }) {
+                    Text("内置高速下载")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = {
+                        val ok = WebDownloadHelper.enqueueSystemDownload(
+                            context = context,
+                            url = req.url,
+                            fileName = req.fileName,
+                            userAgent = webUserAgent,
+                            mimeType = req.mimeType
+                        )
+                        Toast.makeText(
+                            context,
+                            if (ok) "已提交至系统下载器" else "调用系统下载器失败",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        pendingDownloadUrl = null
+                    }) {
+                        Text("系统下载")
+                    }
+                    TextButton(onClick = { pendingDownloadUrl = null }) {
+                        Text("取消")
+                    }
+                }
+            }
+        )
+    }
+
+    if (showDownloadSheet) {
+        WebDownloadCenterDialog(
+            currentUrl = currentUrl,
+            pageTitle = pageTitle,
+            sniffedResources = sniffedResources,
+            isSniffing = isSniffing,
+            tasks = downloadTasks,
+            onDownloadUrl = { url, name ->
+                startInAppDownload(targetUrl = url, suggestedName = name)
+            },
+            onSystemDownload = { url, name ->
+                val ok = WebDownloadHelper.enqueueSystemDownload(
+                    context = context,
+                    url = url,
+                    fileName = name ?: WebDownloadHelper.resolveSafeFileName(url),
+                    userAgent = webUserAgent
+                )
+                Toast.makeText(
+                    context,
+                    if (ok) "已提交至系统下载器" else "调用系统下载器失败",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onOpenDownloadedFile = { path ->
+                FileUtils.openFile(context, File(path))
+            },
+            onDismiss = { showDownloadSheet = false }
+        )
+    }
+}
+
+private data class PendingDownloadRequest(
+    val url: String,
+    val fileName: String,
+    val contentDisposition: String? = null,
+    val mimeType: String? = null
+)
+
+private fun parseSniffedResources(rawJson: String?): List<SniffedWebResource> {
+    if (rawJson.isNullOrBlank() || rawJson == "null") return emptyList()
+    return try {
+        // evaluateJavascript 返回带引号的 JSON 字符串，先解一层字符串包装
+        val unwrapped = if (rawJson.startsWith("\"") && rawJson.endsWith("\"")) {
+            org.json.JSONTokener(rawJson).nextValue().toString()
+        } else {
+            rawJson
+        }
+        val array = JSONArray(unwrapped)
+        val result = mutableListOf<SniffedWebResource>()
+        for (i in 0 until array.length()) {
+            val obj = array.optJSONObject(i) ?: continue
+            val url = obj.optString("url").takeIf { it.isNotBlank() } ?: continue
+            val title = obj.optString("title").ifBlank { WebDownloadHelper.resolveSafeFileName(url) }
+            val type = obj.optString("type").ifBlank { "资源" }
+            result.add(SniffedWebResource(url = url, title = title, typeLabel = type))
+        }
+        result
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
+@Composable
+private fun WebDownloadCenterDialog(
+    currentUrl: String,
+    pageTitle: String,
+    sniffedResources: List<SniffedWebResource>,
+    isSniffing: Boolean,
+    tasks: List<WebDownloadTask>,
+    onDownloadUrl: (url: String, fileName: String?) -> Unit,
+    onSystemDownload: (url: String, fileName: String?) -> Unit,
+    onOpenDownloadedFile: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    var manualUrl by remember(currentUrl) { mutableStateOf(currentUrl) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Download, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("网页下载与资源嗅探", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            }
+        },
+        text = {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                item {
+                    OutlinedTextField(
+                        value = manualUrl,
+                        onValueChange = { manualUrl = it },
+                        label = { Text("下载链接 / 当前网页地址") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                if (manualUrl.isBlank()) {
+                                    Toast.makeText(context, "请输入下载地址", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    val normalized = BookmarkStore.normalizeUrl(manualUrl)
+                                    val defaultName = if (normalized == currentUrl && pageTitle.isNotBlank()) {
+                                        "${pageTitle.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(40)}.html"
+                                    } else {
+                                        null
+                                    }
+                                    onDownloadUrl(normalized, defaultName)
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(vertical = 8.dp)
+                        ) {
+                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("立即下载", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                if (manualUrl.isNotBlank()) {
+                                    onSystemDownload(BookmarkStore.normalizeUrl(manualUrl), null)
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Text("系统下载器", fontSize = 12.sp)
+                        }
+                    }
+                }
+
+                item {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = if (isSniffing) "正在嗅探当前网页可下载资源..." else "当前页面嗅探到的资源 (${sniffedResources.size})",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                if (sniffedResources.isEmpty() && !isSniffing) {
+                    item {
+                        Text(
+                            text = "未发现视频/文件直链，您也可直接点击页面中的下载链接或长按网页图片保存",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    items(sniffedResources, key = { it.url }) { res ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(4.dp),
+                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                ) {
+                                    Text(
+                                        text = res.typeLabel,
+                                        fontSize = 10.sp,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = res.title,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = res.url,
+                                        fontSize = 10.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                IconButton(onClick = { onDownloadUrl(res.url, null) }) {
+                                    Icon(
+                                        Icons.Default.Download,
+                                        contentDescription = "下载",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (tasks.isNotEmpty()) {
+                    item {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "下载任务（保存至 Download/QFileManager）",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    items(tasks, key = { it.id }) { task ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = task.status == WebDownloadStatus.COMPLETED && task.localPath != null) {
+                                    task.localPath?.let { onOpenDownloadedFile(it) }
+                                }
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = task.fileName,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = when (task.status) {
+                                            WebDownloadStatus.DOWNLOADING -> if (task.totalBytes > 0L) {
+                                                "${(task.downloadedBytes * 100 / task.totalBytes).coerceIn(0, 100)}%"
+                                            } else {
+                                                FileUtils.formatFileSize(task.downloadedBytes)
+                                            }
+                                            WebDownloadStatus.COMPLETED -> "已完成 · 点击打开"
+                                            WebDownloadStatus.FAILED -> "失败"
+                                        },
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = when (task.status) {
+                                            WebDownloadStatus.DOWNLOADING -> MaterialTheme.colorScheme.primary
+                                            WebDownloadStatus.COMPLETED -> Color(0xFF00897B)
+                                            WebDownloadStatus.FAILED -> MaterialTheme.colorScheme.error
+                                        }
+                                    )
+                                }
+                                if (task.status == WebDownloadStatus.DOWNLOADING) {
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    if (task.totalBytes > 0L) {
+                                        LinearProgressIndicator(
+                                            progress = { (task.downloadedBytes.toFloat() / task.totalBytes).coerceIn(0f, 1f) },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    } else {
+                                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                    }
+                                } else if (task.status == WebDownloadStatus.FAILED && !task.errorMessage.isNullOrBlank()) {
+                                    Text(
+                                        text = task.errorMessage,
+                                        fontSize = 10.sp,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭")
+            }
+        }
+    )
 }
 
 private fun openUrlInExternalBrowser(context: Context, rawUrl: String) {
