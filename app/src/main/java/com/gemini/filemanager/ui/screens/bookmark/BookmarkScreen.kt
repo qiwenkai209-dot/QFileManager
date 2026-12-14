@@ -610,9 +610,10 @@ private fun BuiltInWebBrowserView(
         showDownloadSheet = true
         val wv = webViewRef ?: return
         isSniffing = true
+        val curTitle = pageTitle
         wv.evaluateJavascript(WebDownloadHelper.SNIFF_MEDIA_LINKS_JS) { rawJson ->
             isSniffing = false
-            domSniffedResources = parseSniffedResources(rawJson)
+            domSniffedResources = parseSniffedResources(rawJson, curTitle)
         }
     }
 
@@ -1183,7 +1184,7 @@ private data class PendingDownloadRequest(
     val mimeType: String? = null
 )
 
-private fun parseSniffedResources(rawJson: String?): List<SniffedWebResource> {
+private fun parseSniffedResources(rawJson: String?, pageTitle: String? = null): List<SniffedWebResource> {
     if (rawJson.isNullOrBlank() || rawJson == "null") return emptyList()
     return try {
         // evaluateJavascript 返回带引号的 JSON 字符串，先解一层字符串包装
@@ -1197,10 +1198,29 @@ private fun parseSniffedResources(rawJson: String?): List<SniffedWebResource> {
         for (i in 0 until array.length()) {
             val obj = array.optJSONObject(i) ?: continue
             val url = obj.optString("url").takeIf { it.isNotBlank() } ?: continue
-            val title = obj.optString("title").ifBlank { WebDownloadHelper.resolveSafeFileName(url) }
+            val rawTitle = obj.optString("title")
             val type = obj.optString("type").ifBlank { "资源" }
             val isVideo = obj.optBoolean("isVideo", false)
-            result.add(SniffedWebResource(url = url, title = title, typeLabel = type, isVideo = isVideo))
+            val suggestedName = if (isVideo) {
+                WebDownloadHelper.buildMatchedVideoFileName(
+                    url = url,
+                    preferredTitle = rawTitle.ifBlank { pageTitle }
+                )
+            } else {
+                WebDownloadHelper.resolveSafeFileName(
+                    url = url,
+                    fallbackPrefix = rawTitle.ifBlank { pageTitle ?: "download" }
+                )
+            }
+            result.add(
+                SniffedWebResource(
+                    url = url,
+                    title = suggestedName,
+                    typeLabel = type,
+                    isVideo = isVideo,
+                    suggestedFileName = suggestedName
+                )
+            )
         }
         result
     } catch (_: Exception) {
@@ -1360,7 +1380,10 @@ private fun WebDownloadCenterDialog(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
-                                IconButton(onClick = { onDownloadUrl(res.url, null) }) {
+                                IconButton(onClick = {
+                                    val targetFileName = res.suggestedFileName.ifBlank { res.title }
+                                    onDownloadUrl(res.url, targetFileName)
+                                }) {
                                     Icon(
                                         Icons.Default.Download,
                                         contentDescription = "下载",

@@ -37,7 +37,7 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: QFileManager-v1.0.10-debug
+          name: QFileManager-v1.0.11-debug
           path: app/build/outputs/apk/debug/*.apk
           retention-days: 30
 
@@ -45,22 +45,16 @@ jobs:
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.10-${{ github.run_number }}
-          name: "Q管理 v1.0.10 (Build ${{ github.run_number }})"
+          tag_name: v1.0.11-${{ github.run_number }}
+          name: "Q管理 v1.0.11 (Build ${{ github.run_number }})"
           body: |
             ### 🚀 Q管理 (QFileManager) 自动构建发布
             
             - **Commit**: ${{ github.sha }}
-            - **功能修复更新 (v1.0.10)**:
-              - 📡 **修复 LocalSend 连接与服务启停问题**：
-                - 修复双卡/VPN 下局域网 IP 识别错乱、HTTP/HTTPS 协议不匹配与 5 秒超时的连接隐患，严格释放扫描连接池并支持协议自动回退重连
-                - 改为进入 LocalSend 界面自动开启监听服务，退出界面立即停止监听与发现服务并释放 53317 端口（开启 `SO_REUSEADDR` 支持秒级重启）
-                - 修复系统文件挑选器选中 `content://` 文件后无法发送的问题
-              - 🌐 **同步修复 SMB 共享连接与上传失败问题**：
-                - 放宽 JCIFS IPC 强制签名与访客回退限制，新增 AUTO 模式向纯 SMB2~3 协议自动回退重连
-                - 上传到共享时若服务端拒绝随机写入 `openRandomAccess("rw")`，自动回退至标准 `openOutputStream()` 顺序流兼容写入
-              - 🎬 **网页下载重点升级视频嗅探与下载**：
-                - 在网页加载拦截中实时捕获 MP4 / M3U8 视频流量并高亮角标提示；支持直接将在线 M3U8 视频流自动合并转 MP4 保存，下载完成点击即可在内置播放器播放
+            - **功能修复更新 (v1.0.11)**:
+              - 🎬 **影片下载保留原影片名称**：
+                - 网页视频嗅探与下载优先识别保留服务器/URL 原始影片文件名或页面原影片标题，避免生成 `index.mp4` / `playlist.mp4` / 时间戳等无意义文件名
+                - 列表显示名称与实际下载保存名称保持完全一致
           files: app/build/outputs/apk/debug/*.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

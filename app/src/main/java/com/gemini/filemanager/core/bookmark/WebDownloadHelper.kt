@@ -47,7 +47,8 @@ data class SniffedWebResource(
     val url: String,
     val title: String,
     val typeLabel: String,
-    val isVideo: Boolean = false
+    val isVideo: Boolean = false,
+    val suggestedFileName: String = ""
 )
 
 object WebDownloadHelper {
@@ -67,6 +68,72 @@ object WebDownloadHelper {
     private val VIDEO_EXT_REGEX = Regex("""\.(mp4|m3u8|webm|mov|m4v|mkv|flv|avi|3gp|wmv)(\?|$|#|&)""", RegexOption.IGNORE_CASE)
     private val M3U8_REGEX = Regex("""\.m3u8(\?|$|#|&)""", RegexOption.IGNORE_CASE)
     private val TS_SEGMENT_REGEX = Regex("""\.(ts|m4s)(\?|$|#|&)""", RegexOption.IGNORE_CASE)
+
+    private val GENERIC_VIDEO_BASENAMES = setOf(
+        "index", "playlist", "master", "chunklist", "manifest", "hls",
+        "play", "stream", "video", "media", "downloadfile", "default", "v", "src"
+    )
+
+    private fun extractUrlFileName(url: String): String? {
+        return runCatching {
+            val path = Uri.parse(url).lastPathSegment ?: return@runCatching null
+            val decoded = Uri.decode(path).substringAfterLast('/').substringAfterLast('\\')
+            decoded.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    private fun isGenericPlaceholderName(fileName: String): Boolean {
+        val base = fileName.substringBeforeLast('.', fileName).trim().lowercase(Locale.ROOT)
+        if (base.isBlank()) return true
+        if (GENERIC_VIDEO_BASENAMES.contains(base)) return true
+        if (base.matches(Regex("^[0-9a-f]{24,}$")) || base.matches(Regex("^\\d{1,6}$"))) return true
+        return false
+    }
+
+    /**
+     * 计算与原影片一致的安全文件名：
+     * 1. 若 URL 自带真实影片文件名（非 index.m3u8 / playlist.m3u8 / play 等占位名），直接完整保留原文件名；
+     * 2. 若 URL 为流媒体索引或动态接口名，则直接保留网页/标签上的原影片名称。
+     */
+    fun buildMatchedVideoFileName(
+        url: String,
+        preferredTitle: String? = null,
+        mimeType: String? = null
+    ): String {
+        val isM3u8 = M3U8_REGEX.containsMatchIn(url) || mimeType?.contains("mpegurl", true) == true
+        val rawUrlName = extractUrlFileName(url)
+        val cleanTitle = preferredTitle
+            ?.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() && it != "加载中..." && it != "网页视频" && it != "嗅探视频" }
+
+        if (!rawUrlName.isNullOrBlank() && !isGenericPlaceholderName(rawUrlName)) {
+            if (isM3u8) {
+                val base = rawUrlName.substringBeforeLast('.', rawUrlName)
+                return "$base.mp4"
+            }
+            if (rawUrlName.contains('.')) {
+                return rawUrlName
+            }
+            return "$rawUrlName.mp4"
+        }
+
+        if (!cleanTitle.isNullOrBlank()) {
+            val baseTitle = cleanTitle.take(80)
+            val hasExt = VIDEO_EXT_REGEX.containsMatchIn(baseTitle)
+            if (hasExt) {
+                return if (isM3u8) "${baseTitle.substringBeforeLast('.')}.mp4" else baseTitle
+            }
+            val ext = if (isM3u8) "mp4" else {
+                rawUrlName?.substringAfterLast('.', "")
+                    ?.takeIf { it.isNotBlank() && it.length <= 5 && it != "m3u8" && it != "php" && it != "jsp" }
+                    ?: "mp4"
+            }
+            return "$baseTitle.$ext"
+        }
+
+        return resolveSafeFileName(url = url, mimeType = mimeType ?: "video/mp4", fallbackPrefix = "video")
+    }
 
     /**
      * 网络拦截阶段实时识别视频请求（含 H5 播放器后台动态拉取的 mp4 / m3u8 地址）
@@ -89,20 +156,19 @@ object WebDownloadHelper {
         if (!isM3u8 && !isVideoFile) return null
         if (AdBlocker.shouldBlockRequest(url, isForMainFrame = false)) return null
 
-        val cleanTitle = pageTitle?.trim()?.takeIf { it.isNotBlank() && it != "加载中..." }
-        val guessedName = resolveSafeFileName(
+        val matchedFileName = buildMatchedVideoFileName(
             url = url,
-            mimeType = if (isM3u8) "video/mp4" else "video/mp4",
-            fallbackPrefix = cleanTitle ?: "web_video"
+            preferredTitle = pageTitle,
+            mimeType = if (isM3u8) "application/x-mpegURL" else "video/mp4"
         )
-        val displayTitle = cleanTitle?.let { "$it · $guessedName" } ?: guessedName
         val badge = if (isM3u8) "M3U8转MP4" else "视频直链"
 
         return SniffedWebResource(
             url = url,
-            title = displayTitle,
+            title = matchedFileName,
             typeLabel = badge,
-            isVideo = true
+            isVideo = true,
+            suggestedFileName = matchedFileName
         )
     }
 
@@ -182,18 +248,24 @@ object WebDownloadHelper {
         mimeType: String? = null,
         fallbackPrefix: String = "video"
     ): String {
-        val guessed = runCatching {
-            URLUtil.guessFileName(url, contentDisposition, mimeType)
-        }.getOrNull()
+        val guessedFromDisposition = if (!contentDisposition.isNullOrBlank()) {
+            runCatching { URLUtil.guessFileName(url, contentDisposition, mimeType) }.getOrNull()
+        } else {
+            null
+        }
+        val directUrlName = extractUrlFileName(url)
+        val rawCandidate = guessedFromDisposition
+            ?: directUrlName?.takeIf { !isGenericPlaceholderName(it) }
+            ?: runCatching { URLUtil.guessFileName(url, contentDisposition, mimeType) }.getOrNull()
 
-        var clean = (guessed ?: "")
+        var clean = (rawCandidate ?: "")
             .replace(Regex("[\\\\/:*?\"<>|]"), "_")
             .trim()
         val isM3u8 = M3U8_REGEX.containsMatchIn(url)
         if (isM3u8) {
             val base = clean.substringBeforeLast('.', clean)
-                .takeIf { it.isNotBlank() && it != "downloadfile" }
-                ?: "${fallbackPrefix.replace(Regex("[\\\\/:*?\"<>|]"), "_")}_${System.currentTimeMillis()}"
+                .takeIf { it.isNotBlank() && !isGenericPlaceholderName(it) }
+                ?: fallbackPrefix.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "video_${System.currentTimeMillis()}" }
             return "$base.mp4"
         }
 
@@ -210,7 +282,7 @@ object WebDownloadHelper {
             }
             val base = fallbackPrefix.ifBlank { hostPart.ifBlank { "video" } }
                 .replace(Regex("[\\\\/:*?\"<>|]"), "_")
-            clean = "${base}_${System.currentTimeMillis()}.$ext"
+            clean = if (base.contains('.')) base else "$base.$ext"
         }
         return clean
     }
@@ -321,20 +393,32 @@ object WebDownloadHelper {
                     val respContentDisp = resp.header("Content-Disposition") ?: contentDisposition
                     val respMime = resp.header("Content-Type")?.substringBefore(';')?.trim() ?: mimeType
 
+                    val dispositionFileName = if (!respContentDisp.isNullOrBlank()) {
+                        runCatching { URLUtil.guessFileName(url, respContentDisp, respMime) }
+                            .getOrNull()
+                            ?.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                            ?.trim()
+                            ?.takeIf { it.isNotBlank() && !isGenericPlaceholderName(it) }
+                    } else {
+                        null
+                    }
+                    val chosenName = dispositionFileName
+                        ?: suggestedFileName?.takeIf { it.isNotBlank() }
+                        ?: resolveSafeFileName(url, respContentDisp, respMime)
+
                     // 若重定向或响应 Content-Type 指向 m3u8 播放列表，转交 FFmpeg 合并为 MP4
                     if (respMime?.contains("mpegurl", true) == true) {
                         return@withContext downloadM3u8AsMp4Internal(
                             appCtx = appCtx,
                             taskId = taskId,
                             m3u8Url = resp.request.url.toString(),
-                            suggestedFileName = suggestedFileName,
+                            suggestedFileName = chosenName,
                             userAgent = userAgent,
                             refererUrl = refererUrl
                         )
                     }
 
-                    val finalName = suggestedFileName?.takeIf { it.isNotBlank() }
-                        ?: resolveSafeFileName(url, respContentDisp, respMime)
+                    val finalName = chosenName
                     val destFile = buildUniqueDestFile(targetDir, finalName)
                     val total = body.contentLength()
 
