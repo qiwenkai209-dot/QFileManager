@@ -16,6 +16,8 @@ import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -33,6 +35,16 @@ class LocalSendServer(
     private val json = Json { ignoreUnknownKeys = true }
     private val pendingSessions = ConcurrentHashMap<String, Map<String, FileInfoDto>>()
     private val activeUploads = AtomicInteger(0)
+
+    init {
+        // 强制开启 SO_REUSEADDR，防止退出 LocalSend 后迅速重入时因 TIME_WAIT 端口占用导致服务启动失败
+        setServerSocketFactory {
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(port))
+            }
+        }
+    }
 
     override fun serve(session: IHTTPSession): Response {
         val uri = session.uri

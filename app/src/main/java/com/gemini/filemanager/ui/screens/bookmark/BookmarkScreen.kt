@@ -58,6 +58,7 @@ import com.gemini.filemanager.core.bookmark.WebDownloadStatus
 import com.gemini.filemanager.core.bookmark.WebDownloadTask
 import com.gemini.filemanager.core.file.FileUtils
 import com.gemini.filemanager.data.model.BookmarkItem
+import com.gemini.filemanager.ui.components.VideoPlayerDialog
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import java.io.File
@@ -551,12 +552,25 @@ private fun BuiltInWebBrowserView(
     val adBlockEnabledState by rememberUpdatedState(adBlockEnabled)
     var blockedAdsCount by remember { mutableIntStateOf(0) }
 
-    // 网页下载中心状态
+    // 网页视频与文件下载中心状态
     val downloadTasks by WebDownloadHelper.tasks.collectAsState()
     var showDownloadSheet by remember { mutableStateOf(false) }
-    var sniffedResources by remember { mutableStateOf<List<SniffedWebResource>>(emptyList()) }
+    var networkSniffedVideos by remember { mutableStateOf<List<SniffedWebResource>>(emptyList()) }
+    var domSniffedResources by remember { mutableStateOf<List<SniffedWebResource>>(emptyList()) }
     var isSniffing by remember { mutableStateOf(false) }
     var pendingDownloadUrl by remember { mutableStateOf<PendingDownloadRequest?>(null) }
+    var playingDownloadedVideo by remember { mutableStateOf<File?>(null) }
+    val latestPageTitle by rememberUpdatedState(pageTitle)
+
+    val mergedSniffedResources = remember(networkSniffedVideos, domSniffedResources) {
+        val byUrl = LinkedHashMap<String, SniffedWebResource>()
+        // 网络实时嗅探视频置顶，其次 DOM 嗅探视频，最后其他文件
+        networkSniffedVideos.forEach { byUrl[it.url] = it }
+        domSniffedResources.filter { it.isVideo }.forEach { byUrl.putIfAbsent(it.url, it) }
+        domSniffedResources.filterNot { it.isVideo }.forEach { byUrl.putIfAbsent(it.url, it) }
+        byUrl.values.toList()
+    }
+    val detectedVideoCount = mergedSniffedResources.count { it.isVideo }
 
     var existingBookmark by remember(currentUrl) {
         mutableStateOf(store.findByUrl(currentUrl))
@@ -568,7 +582,12 @@ private fun BuiltInWebBrowserView(
         contentDisposition: String? = null,
         mimeType: String? = null
     ) {
-        Toast.makeText(context, "开始下载到 Download/QFileManager...", Toast.LENGTH_SHORT).show()
+        val isM3u8 = targetUrl.contains(".m3u8", ignoreCase = true)
+        Toast.makeText(
+            context,
+            if (isM3u8) "开始下载 M3U8 并自动合并为 MP4..." else "开始下载视频/文件到 Download/QFileManager...",
+            Toast.LENGTH_SHORT
+        ).show()
         scope.launch {
             val result = WebDownloadHelper.downloadInApp(
                 context = context,
@@ -593,7 +612,7 @@ private fun BuiltInWebBrowserView(
         isSniffing = true
         wv.evaluateJavascript(WebDownloadHelper.SNIFF_MEDIA_LINKS_JS) { rawJson ->
             isSniffing = false
-            sniffedResources = parseSniffedResources(rawJson)
+            domSniffedResources = parseSniffedResources(rawJson)
         }
     }
 
@@ -808,17 +827,22 @@ private fun BuiltInWebBrowserView(
                         Icon(Icons.Default.ContentCopy, contentDescription = "复制网址")
                     }
                     val activeDownloadCount = downloadTasks.count { it.status == WebDownloadStatus.DOWNLOADING }
+                    val badgeNum = if (activeDownloadCount > 0) activeDownloadCount else detectedVideoCount
                     Box(contentAlignment = Alignment.TopEnd) {
                         IconButton(onClick = { openDownloadPanel() }) {
                             Icon(
                                 imageVector = Icons.Default.Download,
-                                contentDescription = "下载管理",
-                                tint = if (activeDownloadCount > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                contentDescription = "下载视频",
+                                tint = if (activeDownloadCount > 0 || detectedVideoCount > 0) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                }
                             )
                         }
-                        if (activeDownloadCount > 0) {
+                        if (badgeNum > 0) {
                             Badge(modifier = Modifier.padding(top = 4.dp, end = 4.dp)) {
-                                Text("$activeDownloadCount", fontSize = 9.sp)
+                                Text("$badgeNum", fontSize = 9.sp)
                             }
                         }
                     }
@@ -856,11 +880,20 @@ private fun BuiltInWebBrowserView(
                             view: WebView?,
                             request: WebResourceRequest?
                         ): WebResourceResponse? {
-                            if (adBlockEnabledState && request != null) {
+                            if (request != null) {
                                 val reqUrl = request.url?.toString()
-                                if (AdBlocker.shouldBlockRequest(reqUrl, request.isForMainFrame)) {
+                                if (adBlockEnabledState && AdBlocker.shouldBlockRequest(reqUrl, request.isForMainFrame)) {
                                     mainHandler.post { blockedAdsCount++ }
                                     return AdBlocker.emptyBlockedResponse()
+                                }
+                                // 实时嗅探播放器发起的 MP4 / M3U8 视频流量请求
+                                val videoRes = WebDownloadHelper.detectVideoResourceFromRequest(reqUrl, latestPageTitle)
+                                if (videoRes != null) {
+                                    mainHandler.post {
+                                        if (networkSniffedVideos.none { it.url == videoRes.url }) {
+                                            networkSniffedVideos = (listOf(videoRes) + networkSniffedVideos).take(25)
+                                        }
+                                    }
                                 }
                             }
                             return super.shouldInterceptRequest(view, request)
@@ -899,6 +932,10 @@ private fun BuiltInWebBrowserView(
                         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                             isLoading = true
                             if (!url.isNullOrBlank()) {
+                                if (url != currentUrl) {
+                                    networkSniffedVideos = emptyList()
+                                    domSniffedResources = emptyList()
+                                }
                                 currentUrl = url
                                 existingBookmark = store.findByUrl(url)
                             }
@@ -1096,7 +1133,7 @@ private fun BuiltInWebBrowserView(
         WebDownloadCenterDialog(
             currentUrl = currentUrl,
             pageTitle = pageTitle,
-            sniffedResources = sniffedResources,
+            sniffedResources = mergedSniffedResources,
             isSniffing = isSniffing,
             tasks = downloadTasks,
             onDownloadUrl = { url, name ->
@@ -1116,9 +1153,25 @@ private fun BuiltInWebBrowserView(
                 ).show()
             },
             onOpenDownloadedFile = { path ->
-                FileUtils.openFile(context, File(path))
+                val f = File(path)
+                val ext = f.extension.lowercase()
+                if (FileUtils.isVideoExtension(ext) || FileUtils.isAudioExtension(ext)) {
+                    showDownloadSheet = false
+                    playingDownloadedVideo = f
+                } else {
+                    FileUtils.openFile(context, f)
+                }
             },
             onDismiss = { showDownloadSheet = false }
+        )
+    }
+
+    playingDownloadedVideo?.let { videoFile ->
+        VideoPlayerDialog(
+            videoFile = videoFile,
+            title = videoFile.name,
+            isAudio = FileUtils.isAudioExtension(videoFile.extension),
+            onDismissRequest = { playingDownloadedVideo = null }
         )
     }
 }
@@ -1146,7 +1199,8 @@ private fun parseSniffedResources(rawJson: String?): List<SniffedWebResource> {
             val url = obj.optString("url").takeIf { it.isNotBlank() } ?: continue
             val title = obj.optString("title").ifBlank { WebDownloadHelper.resolveSafeFileName(url) }
             val type = obj.optString("type").ifBlank { "资源" }
-            result.add(SniffedWebResource(url = url, title = title, typeLabel = type))
+            val isVideo = obj.optBoolean("isVideo", false)
+            result.add(SniffedWebResource(url = url, title = title, typeLabel = type, isVideo = isVideo))
         }
         result
     } catch (_: Exception) {
@@ -1173,9 +1227,9 @@ private fun WebDownloadCenterDialog(
         onDismissRequest = onDismiss,
         title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Download, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Icon(Icons.Default.VideoLibrary, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("网页下载与资源嗅探", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text("网页视频下载与资源嗅探", fontSize = 17.sp, fontWeight = FontWeight.Bold)
             }
         },
         text = {
@@ -1232,11 +1286,16 @@ private fun WebDownloadCenterDialog(
                     }
                 }
 
+                val videoCount = sniffedResources.count { it.isVideo }
                 item {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = if (isSniffing) "正在嗅探当前网页可下载资源..." else "当前页面嗅探到的资源 (${sniffedResources.size})",
+                        text = when {
+                            isSniffing && videoCount == 0 -> "正在嗅探网页视频与可下载资源..."
+                            videoCount > 0 -> "已捕获本页视频 ($videoCount 个 · 含实时流量嗅探)"
+                            else -> "页面资源 (${sniffedResources.size})"
+                        },
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary
@@ -1246,7 +1305,7 @@ private fun WebDownloadCenterDialog(
                 if (sniffedResources.isEmpty() && !isSniffing) {
                     item {
                         Text(
-                            text = "未发现视频/文件直链，您也可直接点击页面中的下载链接或长按网页图片保存",
+                            text = "暂无捕获到视频流；建议先点击播放网页视频，播放器加载流后会自动嗅探到 MP4 / M3U8 地址",
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1255,7 +1314,11 @@ private fun WebDownloadCenterDialog(
                     items(sniffedResources, key = { it.url }) { res ->
                         Surface(
                             shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            color = if (res.isVideo) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                            },
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Row(
@@ -1266,12 +1329,16 @@ private fun WebDownloadCenterDialog(
                             ) {
                                 Surface(
                                     shape = RoundedCornerShape(4.dp),
-                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                    color = if (res.isVideo) {
+                                        Color(0xFF00897B).copy(alpha = 0.16f)
+                                    } else {
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                    }
                                 ) {
                                     Text(
                                         text = res.typeLabel,
                                         fontSize = 10.sp,
-                                        color = MaterialTheme.colorScheme.primary,
+                                        color = if (res.isVideo) Color(0xFF00897B) else MaterialTheme.colorScheme.primary,
                                         fontWeight = FontWeight.Bold,
                                         modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                                     )
@@ -1346,10 +1413,12 @@ private fun WebDownloadCenterDialog(
                                         text = when (task.status) {
                                             WebDownloadStatus.DOWNLOADING -> if (task.totalBytes > 0L) {
                                                 "${(task.downloadedBytes * 100 / task.totalBytes).coerceIn(0, 100)}%"
+                                            } else if (task.statusDetail.isNotBlank()) {
+                                                task.statusDetail
                                             } else {
                                                 FileUtils.formatFileSize(task.downloadedBytes)
                                             }
-                                            WebDownloadStatus.COMPLETED -> "已完成 · 点击打开"
+                                            WebDownloadStatus.COMPLETED -> "已完成 · 点击播放/打开"
                                             WebDownloadStatus.FAILED -> "失败"
                                         },
                                         fontSize = 11.sp,

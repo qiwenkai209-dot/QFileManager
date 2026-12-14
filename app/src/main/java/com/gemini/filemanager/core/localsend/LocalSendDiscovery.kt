@@ -29,7 +29,11 @@ class LocalSendDiscovery(
 ) {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var listenJob: Job? = null
+    private var scanJob: Job? = null
+    private var announceJob: Job? = null
     private var socket: MulticastSocket? = null
+    @Volatile
+    private var stopped = false
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -58,24 +62,29 @@ class LocalSendDiscovery(
     }
 
     fun start() {
+        stopped = false
         val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         multicastLock = wifi?.createMulticastLock("LocalSendMulticastLock")?.apply {
-            setReferenceCounted(true)
+            setReferenceCounted(false)
             acquire()
         }
 
         listenJob = scope.launch(Dispatchers.IO) {
             try {
                 val group = InetAddress.getByName(LocalSendConstants.MULTICAST_ADDRESS)
-                val s = MulticastSocket(LocalSendConstants.PORT)
+                // 先设置 reuseAddress 再 bind，彻底解决退出页面后短期重入时的端口复用冲突
+                val s = MulticastSocket(null).apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(LocalSendConstants.PORT))
+                }
                 socket = s
-                s.reuseAddress = true
 
-                // 加入组播组（绑定所有活动且支持组播的网卡）
+                // 加入组播组（绑定所有活动且支持组播的局域网网卡）
                 val networkInterfaces = NetworkInterface.getNetworkInterfaces()
                 while (networkInterfaces.hasMoreElements()) {
                     val nif = networkInterfaces.nextElement()
-                    if (nif.isUp && !nif.isLoopback && nif.supportsMulticast()) {
+                    val ifName = nif.name.orEmpty().lowercase()
+                    if (nif.isUp && !nif.isLoopback && nif.supportsMulticast() && !isCellularOrVpnInterface(ifName)) {
                         try {
                             s.joinGroup(InetSocketAddress(group, LocalSendConstants.PORT), nif)
                         } catch (ignored: Exception) {}
@@ -83,7 +92,7 @@ class LocalSendDiscovery(
                 }
 
                 val buffer = ByteArray(4096)
-                while (isActive) {
+                while (isActive && !stopped) {
                     val packet = DatagramPacket(buffer, buffer.size)
                     s.receive(packet)
                     val senderIp = packet.address.hostAddress ?: continue
@@ -108,7 +117,7 @@ class LocalSendDiscovery(
                     } catch (ignored: Exception) {}
                 }
             } catch (e: Exception) {
-                e.printStackTrace()
+                if (!stopped) e.printStackTrace()
             }
         }
 
@@ -122,7 +131,8 @@ class LocalSendDiscovery(
      * 发送 UDP 复合上线公告：多网卡组播 + 全网广播 + 局域网定向广播
      */
     fun sendAnnouncement() {
-        scope.launch(Dispatchers.IO) {
+        announceJob?.cancel()
+        announceJob = scope.launch(Dispatchers.IO) {
             val myInfo = LocalSendDeviceDto(
                 alias = myAlias,
                 version = LocalSendConstants.PROTOCOL_VERSION,
@@ -136,14 +146,15 @@ class LocalSendDiscovery(
             )
             val data = json.encodeToString(LocalSendDeviceDto.serializer(), myInfo).toByteArray(Charsets.UTF_8)
 
-            // 1. 发送至组播地址 224.0.0.167（针对每个活动的非环回网卡显式发送）
+            // 1. 发送至组播地址 224.0.0.167（仅限活动局域网网卡）
             try {
                 val group = InetAddress.getByName(LocalSendConstants.MULTICAST_ADDRESS)
                 val nifs = NetworkInterface.getNetworkInterfaces()
                 var sentAny = false
                 while (nifs.hasMoreElements()) {
                     val nif = nifs.nextElement()
-                    if (nif.isUp && !nif.isLoopback && nif.supportsMulticast()) {
+                    val ifName = nif.name.orEmpty().lowercase()
+                    if (nif.isUp && !nif.isLoopback && nif.supportsMulticast() && !isCellularOrVpnInterface(ifName)) {
                         try {
                             val s = MulticastSocket()
                             s.networkInterface = nif
@@ -213,7 +224,7 @@ class LocalSendDiscovery(
      * 遵循 LocalSend 官方协议规范，主动调用对方的 /api/localsend/v2/register 进行对等注册
      */
     private fun registerToRemoteDevice(targetIp: String, targetPort: Int, myInfo: LocalSendDeviceDto) {
-        val protocols = listOf("http", "https")
+        val protocols = listOf("https", "http")
         val jsonStr = json.encodeToString(LocalSendDeviceDto.serializer(), myInfo)
         val body = jsonStr.toRequestBody("application/json; charset=utf-8".toMediaType())
 
@@ -234,8 +245,13 @@ class LocalSendDiscovery(
      * 针对家用/企业路由器屏蔽组播的情况，执行全网段 HTTP/HTTPS 高并发 Ping 探测
      */
     fun scanLocalSubnet(onProgress: ((Int, Int) -> Unit)? = null) {
-        scope.launch(Dispatchers.IO) {
-            val localIp = getLocalIpAddress() ?: return@launch
+        scanJob?.cancel()
+        scanJob = scope.launch(Dispatchers.IO) {
+            val localIp = getLocalIpAddress()
+            if (localIp == null) {
+                withContext(Dispatchers.Main) { onProgress?.invoke(254, 254) }
+                return@launch
+            }
             val prefix = localIp.substringBeforeLast(".") + "."
 
             val deferreds = mutableListOf<Deferred<Unit>>()
@@ -246,39 +262,43 @@ class LocalSendDiscovery(
                 if (targetIp == localIp) continue
 
                 deferreds.add(async {
+                    if (!isActive || stopped) return@async
                     pingDevice(targetIp)
-                    synchronized(this@LocalSendDiscovery) {
+                    val done = synchronized(this@LocalSendDiscovery) {
                         completedCount++
-                        onProgress?.invoke(completedCount, 254)
+                        completedCount
                     }
-                    Unit
+                    onProgress?.invoke(done, 254)
                 })
             }
             deferreds.awaitAll()
+            onProgress?.invoke(254, 254)
         }
     }
 
     /**
-     * 探测单个 IP 是否运行了 LocalSend（兼容 HTTP 与 HTTPS 官方客户端）
+     * 探测单个 IP 是否运行了 LocalSend（兼容 HTTP 与 HTTPS 官方客户端，并严格释放连接池）
      */
     suspend fun pingDevice(ip: String): DiscoveredDevice? = withContext(Dispatchers.IO) {
         val protocols = listOf("https", "http")
         for (proto in protocols) {
+            if (stopped) return@withContext null
             val url = "$proto://$ip:${LocalSendConstants.PORT}${LocalSendConstants.PATH_INFO}"
             try {
                 val req = Request.Builder().url(url).build()
-                val resp = pingClient.newCall(req).execute()
-                if (resp.isSuccessful) {
-                    val body = resp.body?.string() ?: continue
-                    val dto = json.decodeFromString<LocalSendDeviceDto>(body)
-                    if (dto.fingerprint != myFingerprint) {
-                        val device = DiscoveredDevice(
-                            ip = ip,
-                            port = dto.port,
-                            device = dto.copy(protocol = proto)
-                        )
-                        onDeviceFound(device)
-                        return@withContext device
+                pingClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val body = resp.body?.string() ?: return@use
+                        val dto = json.decodeFromString<LocalSendDeviceDto>(body)
+                        if (dto.fingerprint != myFingerprint) {
+                            val device = DiscoveredDevice(
+                                ip = ip,
+                                port = dto.port,
+                                device = dto.copy(protocol = proto)
+                            )
+                            onDeviceFound(device)
+                            return@withContext device
+                        }
                     }
                 }
             } catch (ignored: Exception) {}
@@ -286,33 +306,68 @@ class LocalSendDiscovery(
         null
     }
 
-    fun getLocalIpAddress(): String? {
-        try {
-            val en = NetworkInterface.getNetworkInterfaces()
-            while (en.hasMoreElements()) {
-                val intf = en.nextElement()
-                if (!intf.isUp || intf.isLoopback) continue
-                val enumIpAddr = intf.inetAddresses
-                while (enumIpAddr.hasMoreElements()) {
-                    val inetAddress = enumIpAddr.nextElement()
-                    if (!inetAddress.isLoopbackAddress && inetAddress is Inet4Address) {
-                        return inetAddress.hostAddress
-                    }
-                }
-            }
-        } catch (ignored: Exception) {}
-        return null
-    }
+    fun getLocalIpAddress(): String? = findBestLanIpv4Address()
 
     fun stop() {
+        stopped = true
+        announceJob?.cancel()
+        scanJob?.cancel()
         listenJob?.cancel()
         try {
             socket?.close()
         } catch (ignored: Exception) {}
+        socket = null
         try {
             if (multicastLock?.isHeld == true) {
                 multicastLock?.release()
             }
         } catch (ignored: Exception) {}
+        multicastLock = null
+    }
+
+    companion object {
+        private fun isCellularOrVpnInterface(name: String): Boolean {
+            val lower = name.lowercase()
+            return lower.startsWith("rmnet") ||
+                lower.startsWith("ccmni") ||
+                lower.startsWith("tun") ||
+                lower.startsWith("tap") ||
+                lower.startsWith("ppp") ||
+                lower.startsWith("vnic") ||
+                lower.startsWith("dummy")
+        }
+
+        fun findBestLanIpv4Address(): String? {
+            try {
+                val lanCandidates = mutableListOf<Pair<Int, String>>()
+                val en = NetworkInterface.getNetworkInterfaces()
+                while (en.hasMoreElements()) {
+                    val intf = en.nextElement()
+                    if (!intf.isUp || intf.isLoopback) continue
+                    val ifName = intf.name.orEmpty().lowercase()
+                    if (isCellularOrVpnInterface(ifName)) continue
+
+                    val enumIpAddr = intf.inetAddresses
+                    while (enumIpAddr.hasMoreElements()) {
+                        val inetAddress = enumIpAddr.nextElement()
+                        if (!inetAddress.isLoopbackAddress && inetAddress is Inet4Address) {
+                            val ip = inetAddress.hostAddress ?: continue
+                            if (ip.startsWith("169.254.")) continue
+                            val priority = when {
+                                (ifName.startsWith("wlan") || ifName.startsWith("ap") || ifName.startsWith("eth")) &&
+                                    ip.startsWith("192.168.") -> 0
+                                ifName.startsWith("wlan") || ifName.startsWith("ap") || ifName.startsWith("eth") -> 1
+                                ip.startsWith("192.168.") -> 2
+                                ip.startsWith("172.") || ip.startsWith("10.") -> 3
+                                else -> 4
+                            }
+                            lanCandidates.add(priority to ip)
+                        }
+                    }
+                }
+                return lanCandidates.minByOrNull { it.first }?.second
+            } catch (ignored: Exception) {}
+            return null
+        }
     }
 }

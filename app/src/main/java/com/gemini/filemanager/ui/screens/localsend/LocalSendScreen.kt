@@ -47,10 +47,19 @@ fun LocalSendScreen(
     val pendingFiles by viewModel.pendingFilesToSend.collectAsState()
     val isSubnetScanning by viewModel.isSubnetScanning.collectAsState()
     val subnetScanProgress by viewModel.subnetScanProgress.collectAsState()
+    val isServiceRunning by viewModel.isServiceRunning.collectAsState()
 
     var showManualIpDialog by remember { mutableStateOf(false) }
     var manualIpText by remember { mutableStateOf("") }
     var isConnectingManualIp by remember { mutableStateOf(false) }
+
+    // 进入 LocalSend 界面即开启监听与发现服务，退出界面立即停止服务并释放 53317 端口
+    DisposableEffect(Unit) {
+        viewModel.startService()
+        onDispose {
+            viewModel.stopService()
+        }
+    }
 
     LaunchedEffect(initialFiles) {
         if (initialFiles.isNotEmpty()) {
@@ -58,16 +67,15 @@ fun LocalSendScreen(
         }
     }
 
-    // 系统文件挑选器
+    // 系统文件挑选器（兼容 Android 10+ content:// URI 解析）
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris: List<Uri> ->
         if (uris.isNotEmpty()) {
-            val files = uris.mapNotNull { uri ->
-                uri.path?.let { File(it) }
-            }
-            if (files.isNotEmpty()) {
-                viewModel.setPendingFiles(files)
+            viewModel.resolveAndAddSelectedUris(uris) { count ->
+                if (count == 0) {
+                    Toast.makeText(context, "未能读取选中的文件，请重试", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -134,11 +142,11 @@ fun LocalSendScreen(
                         }
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = Color(0xFF00C853).copy(alpha = 0.2f)
+                            color = if (isServiceRunning) Color(0xFF00C853).copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceVariant
                         ) {
                             Text(
-                                text = "在线监听",
-                                color = Color(0xFF00C853),
+                                text = if (isServiceRunning) "在线监听" else "已停止",
+                                color = if (isServiceRunning) Color(0xFF00C853) else MaterialTheme.colorScheme.onSurfaceVariant,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)

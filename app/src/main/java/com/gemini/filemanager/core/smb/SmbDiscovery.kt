@@ -144,29 +144,7 @@ class SmbDiscovery(
     }
 
     fun getLocalIpAddress(): String? {
-        return try {
-            val candidates = mutableListOf<String>()
-            val interfaces = NetworkInterface.getNetworkInterfaces()
-            while (interfaces.hasMoreElements()) {
-                val intf = interfaces.nextElement()
-                if (!intf.isUp || intf.isLoopback) continue
-                val addrs = intf.inetAddresses
-                while (addrs.hasMoreElements()) {
-                    val addr = addrs.nextElement()
-                    if (!addr.isLoopbackAddress && addr is Inet4Address) {
-                        val ip = addr.hostAddress ?: continue
-                        if (!ip.startsWith("169.254.")) {
-                            candidates.add(ip)
-                        }
-                    }
-                }
-            }
-            candidates.firstOrNull {
-                it.startsWith("192.168.") || it.startsWith("10.") || it.startsWith("172.")
-            } ?: candidates.firstOrNull()
-        } catch (_: Exception) {
-            null
-        }
+        return com.gemini.filemanager.core.localsend.LocalSendDiscovery.findBestLanIpv4Address()
     }
 
     fun stopNsd() {

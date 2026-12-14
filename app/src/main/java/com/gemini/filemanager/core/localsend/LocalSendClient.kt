@@ -62,14 +62,18 @@ class LocalSendClient(
         filesToSend: List<File>,
         onProgress: (fileName: String, progress: Float, speed: String) -> Unit
     ): SendResult = withContext(Dispatchers.IO) {
-        val proto = if (target.device.protocol.equals("https", ignoreCase = true)) "https" else "http"
-        val baseUrl = "$proto://${target.ip}:${target.port}"
+        val preferredProto = if (target.device.protocol.equals("https", ignoreCase = true)) "https" else "http"
+        val fallbackProto = if (preferredProto == "https") "http" else "https"
+        val candidateProtos = listOf(preferredProto, fallbackProto)
 
         // 1. 组装 PrepareUpload 请求
         val fileMap = mutableMapOf<String, FileInfoDto>()
         val fileMapById = mutableMapOf<String, File>()
 
         for (file in filesToSend) {
+            if (!file.exists() || !file.isFile) {
+                return@withContext SendResult(false, "文件 [${file.name}] 不存在或无法读取")
+            }
             val fileId = UUID.randomUUID().toString()
             val ext = file.extension.lowercase()
             val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
@@ -97,33 +101,46 @@ class LocalSendClient(
         val prepareReq = PrepareUploadRequestDto(info = myInfo, files = fileMap)
         val jsonBody = json.encodeToString(PrepareUploadRequestDto.serializer(), prepareReq)
 
-        val req = Request.Builder()
-            .url("$baseUrl${LocalSendConstants.PATH_PREPARE_UPLOAD}")
-            .post(jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
+        var activeBaseUrl = "$preferredProto://${target.ip}:${target.port}"
+        var respBody: String? = null
+        var lastConnErr: Exception? = null
 
-        val respBody = try {
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    val code = resp.code
-                    val errorMsg = when (code) {
-                        403 -> "对端拒绝接收文件"
-                        400 -> "对端不接受所发文件格式"
-                        404 -> "对端服务未就绪"
-                        500 -> "对端内部错误"
-                        else -> "对端返回错误 (HTTP $code)"
+        // 若目标客户端声明协议与实际监听协议不一致（HTTP/HTTPS），自动回退另一种协议建立握手
+        for (proto in candidateProtos) {
+            val candidateBase = "$proto://${target.ip}:${target.port}"
+            val req = Request.Builder()
+                .url("$candidateBase${LocalSendConstants.PATH_PREPARE_UPLOAD}")
+                .post(jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            try {
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val code = resp.code
+                        val errorMsg = when (code) {
+                            403 -> "对端拒绝接收文件"
+                            400 -> "对端不接受所发文件格式"
+                            404 -> "对端服务未就绪"
+                            500 -> "对端内部错误"
+                            else -> "对端返回错误 (HTTP $code)"
+                        }
+                        return@withContext SendResult(false, errorMsg)
                     }
-                    return@withContext SendResult(false, errorMsg)
+                    activeBaseUrl = candidateBase
+                    respBody = resp.body?.string()
                 }
-                resp.body?.string() ?: return@withContext SendResult(false, "对端握手响应为空")
+                if (respBody != null) break
+            } catch (e: Exception) {
+                lastConnErr = e
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
-            return@withContext SendResult(false, "连接对端失败: ${e.localizedMessage ?: e.message}")
         }
 
+        val resolvedRespBody = respBody ?: return@withContext SendResult(
+            false,
+            "连接对端失败: ${lastConnErr?.localizedMessage ?: lastConnErr?.message ?: "握手响应为空"}"
+        )
+
         val prepareResp = try {
-            json.decodeFromString<PrepareUploadResponseDto>(respBody)
+            json.decodeFromString<PrepareUploadResponseDto>(resolvedRespBody)
         } catch (e: Exception) {
             e.printStackTrace()
             return@withContext SendResult(false, "解析对端准备响应失败")
@@ -179,7 +196,7 @@ class LocalSendClient(
             }
 
             val uploadReq = Request.Builder()
-                .url("$baseUrl${LocalSendConstants.PATH_UPLOAD}?sessionId=$sessionId&fileId=$fileId&token=$token")
+                .url("$activeBaseUrl${LocalSendConstants.PATH_UPLOAD}?sessionId=$sessionId&fileId=$fileId&token=$token")
                 .post(progressBody)
                 .build()
 

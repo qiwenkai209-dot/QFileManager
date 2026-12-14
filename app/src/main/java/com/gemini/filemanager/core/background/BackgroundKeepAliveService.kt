@@ -11,7 +11,6 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.gemini.filemanager.MainActivity
-import com.gemini.filemanager.core.localsend.LocalSendManager
 import com.gemini.filemanager.core.smb.SmbStreamRegistry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,7 +42,6 @@ class BackgroundKeepAliveService : Service() {
         startForeground(NOTIFICATION_ID, buildNotification())
 
         SmbStreamRegistry.attachAppContext(this)
-        LocalSendManager.init(this)
 
         startHeartbeatLoop()
     }
@@ -131,8 +129,8 @@ class BackgroundKeepAliveService : Service() {
 
         val content = when {
             summary.isNotEmpty() -> "$summary · 已锁定 CPU/Wi-Fi 防休眠"
-            state.strictWakeLockEnabled -> "已开启锁屏唤醒锁，LocalSend 与局域网保持在线"
-            else -> "LocalSend 快传在线中，待命传输与后台任务"
+            state.strictWakeLockEnabled -> "已开启锁屏唤醒锁，后台传输与任务保持在线"
+            else -> "后台任务守护待命中，进入 LocalSend 界面即开启互传"
         }
 
         val openIntent = PendingIntent.getActivity(

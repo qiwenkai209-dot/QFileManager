@@ -8,6 +8,8 @@ import android.os.Environment
 import android.util.Base64
 import android.webkit.CookieManager
 import android.webkit.URLUtil
+import com.arthenica.ffmpegkit.FFmpegKit
+import com.arthenica.ffmpegkit.ReturnCode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +32,7 @@ data class WebDownloadTask(
     val downloadedBytes: Long = 0L,
     val totalBytes: Long = -1L,
     val status: WebDownloadStatus = WebDownloadStatus.DOWNLOADING,
+    val statusDetail: String = "",
     val localPath: String? = null,
     val errorMessage: String? = null
 )
@@ -43,7 +46,8 @@ enum class WebDownloadStatus {
 data class SniffedWebResource(
     val url: String,
     val title: String,
-    val typeLabel: String
+    val typeLabel: String,
+    val isVideo: Boolean = false
 )
 
 object WebDownloadHelper {
@@ -60,40 +64,101 @@ object WebDownloadHelper {
     private val _tasks = MutableStateFlow<List<WebDownloadTask>>(emptyList())
     val tasks: StateFlow<List<WebDownloadTask>> = _tasks.asStateFlow()
 
+    private val VIDEO_EXT_REGEX = Regex("""\.(mp4|m3u8|webm|mov|m4v|mkv|flv|avi|3gp|wmv)(\?|$|#|&)""", RegexOption.IGNORE_CASE)
+    private val M3U8_REGEX = Regex("""\.m3u8(\?|$|#|&)""", RegexOption.IGNORE_CASE)
+    private val TS_SEGMENT_REGEX = Regex("""\.(ts|m4s)(\?|$|#|&)""", RegexOption.IGNORE_CASE)
+
+    /**
+     * 网络拦截阶段实时识别视频请求（含 H5 播放器后台动态拉取的 mp4 / m3u8 地址）
+     */
+    fun detectVideoResourceFromRequest(url: String?, pageTitle: String? = null): SniffedWebResource? {
+        if (url.isNullOrBlank()) return null
+        if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
+            return null
+        }
+        val lower = url.lowercase(Locale.ROOT)
+        // 排除 m3u8 碎片切片，避免列表被数百个 .ts 分片刷屏
+        if (TS_SEGMENT_REGEX.containsMatchIn(lower)) return null
+
+        val isM3u8 = M3U8_REGEX.containsMatchIn(lower) || lower.contains("mpegurl")
+        val isVideoFile = VIDEO_EXT_REGEX.containsMatchIn(lower) ||
+            lower.contains("mime=video") ||
+            lower.contains("video/mp4") ||
+            lower.contains("video/webm")
+
+        if (!isM3u8 && !isVideoFile) return null
+        if (AdBlocker.shouldBlockRequest(url, isForMainFrame = false)) return null
+
+        val cleanTitle = pageTitle?.trim()?.takeIf { it.isNotBlank() && it != "加载中..." }
+        val guessedName = resolveSafeFileName(
+            url = url,
+            mimeType = if (isM3u8) "video/mp4" else "video/mp4",
+            fallbackPrefix = cleanTitle ?: "web_video"
+        )
+        val displayTitle = cleanTitle?.let { "$it · $guessedName" } ?: guessedName
+        val badge = if (isM3u8) "M3U8转MP4" else "视频直链"
+
+        return SniffedWebResource(
+            url = url,
+            title = displayTitle,
+            typeLabel = badge,
+            isVideo = true
+        )
+    }
+
     val SNIFF_MEDIA_LINKS_JS: String = """
         (function() {
             try {
                 var results = [];
                 var seen = {};
-                function addItem(url, title, typeLabel) {
+                function addItem(url, title, typeLabel, isVideo) {
                     if (!url || typeof url !== 'string') return;
                     if (url.indexOf('http://') !== 0 && url.indexOf('https://') !== 0 && url.indexOf('data:image/') !== 0) return;
                     if (seen[url]) return;
                     seen[url] = true;
-                    results.push({ url: url, title: (title || '').trim(), type: typeLabel });
+                    results.push({ url: url, title: (title || '').trim(), type: typeLabel, isVideo: !!isVideo });
                 }
-                document.querySelectorAll('video, audio').forEach(function(el) {
-                    if (el.currentSrc) addItem(el.currentSrc, el.title || el.getAttribute('aria-label') || '媒体流', el.tagName === 'VIDEO' ? '视频' : '音频');
-                    if (el.src) addItem(el.src, el.title || '媒体资源', el.tagName === 'VIDEO' ? '视频' : '音频');
-                    el.querySelectorAll('source').forEach(function(s) {
-                        if (s.src) addItem(s.src, el.title || '媒体源', el.tagName === 'VIDEO' ? '视频' : '音频');
+                // 1. 优先扫描视频播放器标签与 source 子节点
+                document.querySelectorAll('video').forEach(function(v) {
+                    var label = v.title || v.getAttribute('aria-label') || document.title || '网页视频';
+                    if (v.currentSrc) addItem(v.currentSrc, label, v.currentSrc.toLowerCase().indexOf('.m3u8') >= 0 ? 'M3U8转MP4' : '网页视频', true);
+                    if (v.src) addItem(v.src, label, v.src.toLowerCase().indexOf('.m3u8') >= 0 ? 'M3U8转MP4' : '网页视频', true);
+                    v.querySelectorAll('source').forEach(function(s) {
+                        if (s.src) addItem(s.src, label, s.src.toLowerCase().indexOf('.m3u8') >= 0 ? 'M3U8转MP4' : '网页视频', true);
                     });
                 });
-                var fileExts = /\.(mp4|mkv|webm|mov|m3u8|mp3|flac|wav|m4a|apk|zip|rar|7z|pdf|doc|docx|xls|xlsx|ppt|pptx|txt)(\?|$)/i;
+                // 2. 扫描 OpenGraph / Meta 视频标签
+                document.querySelectorAll('meta[property="og:video"], meta[property="og:video:url"], meta[property="og:video:secure_url"]').forEach(function(m) {
+                    var c = m.getAttribute('content');
+                    if (c) addItem(c, document.title || '页面主视频', '网页视频', true);
+                });
+                // 3. 扫描内联脚本或数据属性中暴露的 mp4 / m3u8 直链
+                var rawHtml = document.documentElement ? document.documentElement.innerHTML : '';
+                if (rawHtml && rawHtml.length < 1500000) {
+                    var mediaRegex = /https?:\/\/[^\s"'<>\\]+?\.(?:mp4|m3u8|webm|mov)(?:\?[^\s"'<>\\]*)?/gi;
+                    var matches = rawHtml.match(mediaRegex) || [];
+                    for (var i = 0; i < Math.min(matches.length, 20); i++) {
+                        var u = matches[i].replace(/\\\//g, '/');
+                        var isHls = u.toLowerCase().indexOf('.m3u8') >= 0;
+                        addItem(u, document.title || '嗅探视频', isHls ? 'M3U8转MP4' : 'MP4视频', true);
+                    }
+                }
+                // 4. 扫描音频及常见文件链接
+                document.querySelectorAll('audio').forEach(function(a) {
+                    if (a.currentSrc) addItem(a.currentSrc, a.title || '音频', '音频', false);
+                    if (a.src) addItem(a.src, a.title || '音频', '音频', false);
+                });
+                var videoExts = /\.(mp4|mkv|webm|mov|m3u8|flv|avi)(\?|$)/i;
+                var fileExts = /\.(mp3|flac|wav|m4a|apk|zip|rar|7z|pdf|doc|docx|xls|xlsx|ppt|pptx|txt)(\?|$)/i;
                 document.querySelectorAll('a[href]').forEach(function(a) {
                     var href = a.href || '';
-                    if (fileExts.test(href) || a.hasAttribute('download')) {
-                        addItem(href, a.innerText || a.getAttribute('download') || '网页文件', '文件链接');
+                    if (videoExts.test(href)) {
+                        addItem(href, a.innerText || a.getAttribute('download') || '视频链接', href.toLowerCase().indexOf('.m3u8') >= 0 ? 'M3U8转MP4' : '视频链接', true);
+                    } else if (fileExts.test(href) || a.hasAttribute('download')) {
+                        addItem(href, a.innerText || a.getAttribute('download') || '文件链接', '文件', false);
                     }
                 });
-                document.querySelectorAll('img[src]').forEach(function(img) {
-                    var w = img.naturalWidth || img.width || 0;
-                    var h = img.naturalHeight || img.height || 0;
-                    if (w >= 160 && h >= 160) {
-                        addItem(img.src, img.alt || '网页图片', '图片');
-                    }
-                });
-                return JSON.stringify(results.slice(0, 30));
+                return JSON.stringify(results.slice(0, 35));
             } catch (e) {
                 return '[]';
             }
@@ -115,7 +180,7 @@ object WebDownloadHelper {
         url: String,
         contentDisposition: String? = null,
         mimeType: String? = null,
-        fallbackPrefix: String = "download"
+        fallbackPrefix: String = "video"
     ): String {
         val guessed = runCatching {
             URLUtil.guessFileName(url, contentDisposition, mimeType)
@@ -124,19 +189,28 @@ object WebDownloadHelper {
         var clean = (guessed ?: "")
             .replace(Regex("[\\\\/:*?\"<>|]"), "_")
             .trim()
-        if (clean.isBlank() || clean == "downloadfile.bin") {
+        val isM3u8 = M3U8_REGEX.containsMatchIn(url)
+        if (isM3u8) {
+            val base = clean.substringBeforeLast('.', clean)
+                .takeIf { it.isNotBlank() && it != "downloadfile" }
+                ?: "${fallbackPrefix.replace(Regex("[\\\\/:*?\"<>|]"), "_")}_${System.currentTimeMillis()}"
+            return "$base.mp4"
+        }
+
+        if (clean.isBlank() || clean == "downloadfile.bin" || clean == "downloadfile") {
             val hostPart = runCatching { Uri.parse(url).host }.getOrNull().orEmpty()
             val ext = when {
+                mimeType?.contains("mp4", true) == true || VIDEO_EXT_REGEX.containsMatchIn(url) -> "mp4"
                 mimeType?.contains("html", true) == true -> "html"
-                mimeType?.contains("mp4", true) == true -> "mp4"
                 mimeType?.contains("jpeg", true) == true || mimeType?.contains("jpg", true) == true -> "jpg"
                 mimeType?.contains("png", true) == true -> "png"
                 mimeType?.contains("apk", true) == true -> "apk"
                 mimeType?.contains("pdf", true) == true -> "pdf"
-                else -> ""
+                else -> "mp4"
             }
-            val base = hostPart.ifBlank { fallbackPrefix }.replace(Regex("[\\\\/:*?\"<>|]"), "_")
-            clean = if (ext.isNotEmpty()) "${base}_${System.currentTimeMillis()}.$ext" else "${base}_${System.currentTimeMillis()}"
+            val base = fallbackPrefix.ifBlank { hostPart.ifBlank { "video" } }
+                .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            clean = "${base}_${System.currentTimeMillis()}.$ext"
         }
         return clean
     }
@@ -164,6 +238,17 @@ object WebDownloadHelper {
         userAgent: String? = null,
         refererUrl: String? = null
     ): WebDownloadTask {
+        val isM3u8 = M3U8_REGEX.containsMatchIn(url) || mimeType?.contains("mpegurl", true) == true
+        if (isM3u8) {
+            return downloadM3u8AsMp4(
+                context = context,
+                m3u8Url = url,
+                suggestedFileName = suggestedFileName,
+                userAgent = userAgent,
+                refererUrl = refererUrl
+            )
+        }
+
         val appCtx = context.applicationContext
         val taskId = UUID.randomUUID().toString()
         val initialName = suggestedFileName?.takeIf { it.isNotBlank() }
@@ -173,7 +258,8 @@ object WebDownloadHelper {
             id = taskId,
             url = url,
             fileName = initialName,
-            status = WebDownloadStatus.DOWNLOADING
+            status = WebDownloadStatus.DOWNLOADING,
+            statusDetail = "正在下载..."
         )
         _tasks.update { listOf(initialTask) + it.take(29) }
 
@@ -181,7 +267,6 @@ object WebDownloadHelper {
             try {
                 val targetDir = getDownloadDirectory()
 
-                // 兼容 data:image/png;base64,... 内嵌资源直接落盘保存
                 if (url.startsWith("data:", ignoreCase = true)) {
                     val commaIdx = url.indexOf(',')
                     if (commaIdx <= 0) throw IllegalArgumentException("无效的数据地址")
@@ -208,6 +293,7 @@ object WebDownloadHelper {
                         downloadedBytes = bytes.size.toLong(),
                         totalBytes = bytes.size.toLong(),
                         status = WebDownloadStatus.COMPLETED,
+                        statusDetail = "已完成",
                         localPath = destFile.absolutePath
                     )
                     updateTask(done)
@@ -234,6 +320,19 @@ object WebDownloadHelper {
                     val body = resp.body ?: throw IllegalStateException("响应体为空")
                     val respContentDisp = resp.header("Content-Disposition") ?: contentDisposition
                     val respMime = resp.header("Content-Type")?.substringBefore(';')?.trim() ?: mimeType
+
+                    // 若重定向或响应 Content-Type 指向 m3u8 播放列表，转交 FFmpeg 合并为 MP4
+                    if (respMime?.contains("mpegurl", true) == true) {
+                        return@withContext downloadM3u8AsMp4Internal(
+                            appCtx = appCtx,
+                            taskId = taskId,
+                            m3u8Url = resp.request.url.toString(),
+                            suggestedFileName = suggestedFileName,
+                            userAgent = userAgent,
+                            refererUrl = refererUrl
+                        )
+                    }
+
                     val finalName = suggestedFileName?.takeIf { it.isNotBlank() }
                         ?: resolveSafeFileName(url, respContentDisp, respMime)
                     val destFile = buildUniqueDestFile(targetDir, finalName)
@@ -259,7 +358,8 @@ object WebDownloadHelper {
                                             fileName = destFile.name,
                                             downloadedBytes = downloaded,
                                             totalBytes = total,
-                                            status = WebDownloadStatus.DOWNLOADING
+                                            status = WebDownloadStatus.DOWNLOADING,
+                                            statusDetail = "正在下载..."
                                         )
                                     )
                                 }
@@ -274,6 +374,7 @@ object WebDownloadHelper {
                         downloadedBytes = downloaded,
                         totalBytes = if (total > 0L) total else downloaded,
                         status = WebDownloadStatus.COMPLETED,
+                        statusDetail = "已完成",
                         localPath = destFile.absolutePath
                     )
                     updateTask(done)
@@ -290,6 +391,115 @@ object WebDownloadHelper {
                 failed
             }
         }
+    }
+
+    private suspend fun downloadM3u8AsMp4(
+        context: Context,
+        m3u8Url: String,
+        suggestedFileName: String? = null,
+        userAgent: String? = null,
+        refererUrl: String? = null
+    ): WebDownloadTask {
+        val appCtx = context.applicationContext
+        val taskId = UUID.randomUUID().toString()
+        val rawName = suggestedFileName?.takeIf { it.isNotBlank() }
+            ?: resolveSafeFileName(m3u8Url, mimeType = "video/mp4", fallbackPrefix = "web_video")
+        val mp4Name = if (rawName.endsWith(".mp4", ignoreCase = true)) rawName else "${rawName.substringBeforeLast('.')}.mp4"
+
+        val initialTask = WebDownloadTask(
+            id = taskId,
+            url = m3u8Url,
+            fileName = mp4Name,
+            status = WebDownloadStatus.DOWNLOADING,
+            statusDetail = "正在拉取 M3U8 视频流并合并 MP4..."
+        )
+        _tasks.update { listOf(initialTask) + it.take(29) }
+
+        return withContext(Dispatchers.IO) {
+            downloadM3u8AsMp4Internal(appCtx, taskId, m3u8Url, mp4Name, userAgent, refererUrl)
+        }
+    }
+
+    private fun downloadM3u8AsMp4Internal(
+        appCtx: Context,
+        taskId: String,
+        m3u8Url: String,
+        suggestedFileName: String?,
+        userAgent: String?,
+        refererUrl: String?
+    ): WebDownloadTask {
+        val targetDir = getDownloadDirectory()
+        val baseName = suggestedFileName?.takeIf { it.isNotBlank() }
+            ?: resolveSafeFileName(m3u8Url, mimeType = "video/mp4", fallbackPrefix = "web_video")
+        val mp4Name = if (baseName.endsWith(".mp4", ignoreCase = true)) baseName else "${baseName.substringBeforeLast('.')}.mp4"
+        val destFile = buildUniqueDestFile(targetDir, mp4Name)
+
+        return try {
+            val headers = buildString {
+                if (!refererUrl.isNullOrBlank()) append("Referer: $refererUrl\r\n")
+                runCatching { CookieManager.getInstance().getCookie(m3u8Url) }
+                    .getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { append("Cookie: $it\r\n") }
+            }
+            val uaArg = if (!userAgent.isNullOrBlank()) "-user_agent \"${escapeArg(userAgent)}\" " else ""
+            val headerArg = if (headers.isNotBlank()) "-headers \"${escapeArg(headers)}\" " else ""
+            val safeInput = escapeArg(m3u8Url)
+            val safeOut = escapeArg(destFile.absolutePath)
+
+            val cmdCopy = "-y $uaArg$headerArg-allowed_extensions ALL -protocol_whitelist file,http,https,tcp,tls,crypto -i \"$safeInput\" -c copy -bsf:a aac_adtstoasc -movflags +faststart \"$safeOut\""
+            var session = FFmpegKit.execute(cmdCopy)
+            if (!ReturnCode.isSuccess(session.returnCode) || !destFile.exists() || destFile.length() == 0L) {
+                if (destFile.exists()) destFile.delete()
+                val cmdAudioTranscode = "-y $uaArg$headerArg-allowed_extensions ALL -protocol_whitelist file,http,https,tcp,tls,crypto -i \"$safeInput\" -c:v copy -c:a aac -movflags +faststart \"$safeOut\""
+                session = FFmpegKit.execute(cmdAudioTranscode)
+            }
+
+            if (ReturnCode.isSuccess(session.returnCode) && destFile.exists() && destFile.length() > 0L) {
+                MediaScannerConnection.scanFile(appCtx, arrayOf(destFile.absolutePath), null, null)
+                val size = destFile.length()
+                val done = WebDownloadTask(
+                    id = taskId,
+                    url = m3u8Url,
+                    fileName = destFile.name,
+                    downloadedBytes = size,
+                    totalBytes = size,
+                    status = WebDownloadStatus.COMPLETED,
+                    statusDetail = "MP4 合并完成",
+                    localPath = destFile.absolutePath
+                )
+                updateTask(done)
+                done
+            } else {
+                if (destFile.exists()) destFile.delete()
+                val errMsg = session.failStackTrace?.lineSequence()?.lastOrNull { it.isNotBlank() }
+                    ?: "M3U8 视频流下载合并失败"
+                val failed = WebDownloadTask(
+                    id = taskId,
+                    url = m3u8Url,
+                    fileName = destFile.name,
+                    status = WebDownloadStatus.FAILED,
+                    errorMessage = errMsg
+                )
+                updateTask(failed)
+                failed
+            }
+        } catch (e: Exception) {
+            if (destFile.exists()) destFile.delete()
+            val failed = WebDownloadTask(
+                id = taskId,
+                url = m3u8Url,
+                fileName = destFile.name,
+                status = WebDownloadStatus.FAILED,
+                errorMessage = e.message ?: "M3U8 视频流处理异常"
+            )
+            updateTask(failed)
+            failed
+        }
+    }
+
+    private fun escapeArg(input: String): String {
+        return input.replace("\"", "\\\"")
     }
 
     fun enqueueSystemDownload(
@@ -322,8 +532,12 @@ object WebDownloadHelper {
 
     private fun updateTask(updated: WebDownloadTask) {
         _tasks.update { list ->
-            list.map { if (it.id == updated.id) updated else it }
+            val exists = list.any { it.id == updated.id }
+            if (exists) {
+                list.map { if (it.id == updated.id) updated else it }
+            } else {
+                listOf(updated) + list
+            }
         }
     }
 }
-

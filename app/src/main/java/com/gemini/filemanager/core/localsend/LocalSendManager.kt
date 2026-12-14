@@ -3,7 +3,6 @@ package com.gemini.filemanager.core.localsend
 import android.content.Context
 import android.os.Build
 import com.gemini.filemanager.core.background.AppBackgroundKeepAliveManager
-import com.gemini.filemanager.core.file.FileUtils
 import com.gemini.filemanager.data.model.DiscoveredDevice
 import com.gemini.filemanager.data.model.TransferDirection
 import com.gemini.filemanager.data.model.TransferItem
@@ -11,20 +10,26 @@ import com.gemini.filemanager.data.model.TransferStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
 object LocalSendManager {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private var isInitialized = false
+    private var scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val lifecycleLock = Any()
+
+    @Volatile
+    private var isRunning = false
     @Volatile
     private var appContext: Context? = null
+
+    private val _isServiceRunning = MutableStateFlow(false)
+    val isServiceRunning = _isServiceRunning.asStateFlow()
 
     private val _discoveredDevices = MutableStateFlow<List<DiscoveredDevice>>(emptyList())
     val discoveredDevices = _discoveredDevices.asStateFlow()
@@ -41,73 +46,138 @@ object LocalSendManager {
     val myFingerprint: String get() = _myFingerprint
 
     fun init(context: Context) {
-        if (isInitialized) return
-        isInitialized = true
+        start(context)
+    }
+
+    fun start(context: Context) {
         val appCtx = context.applicationContext
-        appContext = appCtx
+        synchronized(lifecycleLock) {
+            appContext = appCtx
+            if (isRunning) return
 
-        // 持久化 fingerprint，保证每次启动设备指纹一致
-        val prefs = appCtx.getSharedPreferences("localsend_prefs", Context.MODE_PRIVATE)
-        _myFingerprint = prefs.getString("device_fingerprint", null) ?: run {
-            val newFp = UUID.randomUUID().toString()
-            prefs.edit().putString("device_fingerprint", newFp).apply()
-            newFp
+            if (_myFingerprint.isBlank()) {
+                val prefs = appCtx.getSharedPreferences("localsend_prefs", Context.MODE_PRIVATE)
+                _myFingerprint = prefs.getString("device_fingerprint", null) ?: run {
+                    val newFp = UUID.randomUUID().toString()
+                    prefs.edit().putString("device_fingerprint", newFp).apply()
+                    newFp
+                }
+            }
+
+            // 每次启动新建干净的发现/传输局部作用域的子任务管理
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+            val newDiscovery = LocalSendDiscovery(
+                context = appCtx,
+                scope = scope,
+                myAlias = myAlias,
+                myFingerprint = myFingerprint,
+                onDeviceFound = { device ->
+                    _discoveredDevices.update { list ->
+                        val filtered = list.filter { it.device.fingerprint != device.device.fingerprint }
+                        filtered + device
+                    }
+                }
+            )
+
+            val newServer = LocalSendServer(
+                context = appCtx,
+                myAlias = myAlias,
+                myFingerprint = myFingerprint,
+                onDeviceDiscovered = { device ->
+                    _discoveredDevices.update { list ->
+                        val filtered = list.filter { it.device.fingerprint != device.device.fingerprint }
+                        filtered + device
+                    }
+                },
+                onReceiveProgress = { fileName, progress, totalBytes ->
+                    updateReceiveProgress(fileName, progress, totalBytes)
+                },
+                onFileReceived = { file ->
+                    markReceiveCompleted(file)
+                }
+            )
+
+            val newClient = LocalSendClient(myAlias, myFingerprint)
+
+            discovery = newDiscovery
+            server = newServer
+            client = newClient
+
+            try {
+                // 使用 60 秒读取超时替代 NanoHTTPD 默认 5 秒超时，防止大文件或慢网络握手中断
+                newServer.start(60_000, false)
+            } catch (e: Exception) {
+                e.printStackTrace()
+                // 若 53317 端口短时残留占用，清理一次后重试启动
+                try {
+                    newServer.stop()
+                    newServer.start(60_000, false)
+                } catch (retryEx: Exception) {
+                    retryEx.printStackTrace()
+                }
+            }
+
+            try {
+                newDiscovery.start()
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+
+            isRunning = true
+            _isServiceRunning.value = true
         }
+    }
 
-        discovery = LocalSendDiscovery(
-            context = appCtx,
-            scope = scope,
-            myAlias = myAlias,
-            myFingerprint = myFingerprint,
-            onDeviceFound = { device ->
-                _discoveredDevices.update { list ->
-                    val filtered = list.filter { it.device.fingerprint != device.device.fingerprint }
-                    filtered + device
-                }
+    fun stop() {
+        synchronized(lifecycleLock) {
+            if (!isRunning && server == null && discovery == null) return
+            isRunning = false
+            _isServiceRunning.value = false
+
+            try {
+                discovery?.stop()
+            } catch (_: Exception) {
             }
-        )
+            discovery = null
 
-        server = LocalSendServer(
-            context = appCtx,
-            myAlias = myAlias,
-            myFingerprint = myFingerprint,
-            onDeviceDiscovered = { device ->
-                _discoveredDevices.update { list ->
-                    val filtered = list.filter { it.device.fingerprint != device.device.fingerprint }
-                    filtered + device
-                }
-            },
-            onReceiveProgress = { fileName, progress, totalBytes ->
-                updateReceiveProgress(fileName, progress, totalBytes)
-            },
-            onFileReceived = { file ->
-                markReceiveCompleted(file)
+            try {
+                server?.stop()
+            } catch (_: Exception) {
             }
-        )
+            server = null
+            client = null
 
-        client = LocalSendClient(myAlias, myFingerprint)
-
-        try {
-            server?.start()
-            discovery?.start()
-        } catch (e: Exception) {
-            e.printStackTrace()
+            _discoveredDevices.value = emptyList()
+            appContext?.let { ctx ->
+                AppBackgroundKeepAliveManager.releaseLease(ctx, "localsend_send")
+                AppBackgroundKeepAliveManager.releaseLease(ctx, "localsend_recv")
+            }
         }
     }
 
     fun rescan() {
+        if (!isRunning) {
+            appContext?.let { start(it) }
+        }
         _discoveredDevices.value = emptyList()
         discovery?.sendAnnouncement()
         discovery?.scanLocalSubnet()
     }
 
     fun scanSubnet(onProgress: (Int, Int) -> Unit) {
+        if (!isRunning) {
+            appContext?.let { start(it) }
+        }
         discovery?.scanLocalSubnet(onProgress)
     }
 
     fun addDeviceByIp(ip: String, onResult: (Boolean) -> Unit) {
+        if (!isRunning) {
+            appContext?.let { start(it) }
+        }
         scope.launch(Dispatchers.IO) {
-            val device = discovery?.pingDevice(ip)
+            val device = discovery?.pingDevice(ip.trim())
             withContext(Dispatchers.Main) {
                 onResult(device != null)
             }
@@ -115,10 +185,15 @@ object LocalSendManager {
     }
 
     fun getLocalIp(): String {
-        return discovery?.getLocalIpAddress() ?: "未知局域网IP"
+        return discovery?.getLocalIpAddress()
+            ?: LocalSendDiscovery.findBestLanIpv4Address()
+            ?: "未连接局域网"
     }
 
     fun sendFilesTo(target: DiscoveredDevice, files: List<File>) {
+        if (!isRunning) {
+            appContext?.let { start(it) }
+        }
         val transferItems = files.map { file ->
             TransferItem(
                 id = UUID.randomUUID().toString(),
@@ -217,7 +292,6 @@ object LocalSendManager {
     }
 
     fun onDestroy() {
-        discovery?.stop()
-        server?.stop()
+        stop()
     }
 }

@@ -7,6 +7,7 @@ import android.provider.OpenableColumns
 import com.gemini.filemanager.core.file.FileUtils
 import com.gemini.filemanager.data.model.FileCategory
 import com.gemini.filemanager.data.model.SmbConnectionConfig
+import com.gemini.filemanager.data.model.SmbProtocolMode
 import com.gemini.filemanager.data.model.SmbRemoteFile
 import com.gemini.filemanager.data.model.SmbTransferStatus
 import com.gemini.filemanager.data.model.SmbTransferTask
@@ -132,15 +133,16 @@ object SmbClientManager {
             setProperty("jcifs.client.rcv_buf_size", "1048576")
             setProperty("jcifs.client.snd_buf_size", "1048576")
             setProperty("jcifs.client.maxTransferSize", "1048576")
-            setProperty("jcifs.client.maxMpxCount", "128")
-            setProperty("jcifs.maxBuffers", "64")
+            setProperty("jcifs.client.maxMpxCount", "32")
+            setProperty("jcifs.maxBuffers", "32")
             setProperty("jcifs.client.listSize", "65535")
             setProperty("jcifs.client.attrExpirationPeriod", "10000")
             setProperty("jcifs.client.useLargeReadWrite", "true")
-            setProperty("jcifs.client.useBatching", "true")
-            if (config.isGuest) {
-                setProperty("jcifs.client.allowGuestFallback", "true")
-            }
+            setProperty("jcifs.client.useBatching", "false")
+            // 放宽 IPC 强制签名与允许访客回退，兼容家用路由器/NAS/Windows 无密码或 SMB2 共享
+            setProperty("jcifs.client.ipcSigningEnforced", "false")
+            setProperty("jcifs.client.signingPreferred", "false")
+            setProperty("jcifs.client.allowGuestFallback", "true")
         }
         return BaseContext(PropertyConfiguration(props))
     }
@@ -220,30 +222,34 @@ object SmbClientManager {
         targetUrl: String
     ): Result<List<SmbRemoteFile>> = withContext(Dispatchers.IO) {
         val normalizedUrl = if (targetUrl.endsWith("/")) targetUrl else "$targetUrl/"
+        var activeConfig = config
         var retryCount = 0
         while (true) {
             try {
                 val list = try {
-                    listDirectoryInternal(config, normalizedUrl, forceAnonymous = false)
+                    listDirectoryInternal(activeConfig, normalizedUrl, forceAnonymous = false)
                 } catch (authEx: SmbAuthException) {
-                    if (config.isGuest) {
-                        listDirectoryInternal(config, normalizedUrl, forceAnonymous = true)
+                    if (activeConfig.isGuest || (activeConfig.username.isBlank() && activeConfig.password.isBlank())) {
+                        listDirectoryInternal(activeConfig, normalizedUrl, forceAnonymous = true)
                     } else {
                         throw authEx
                     }
                 }
                 return@withContext Result.success(list)
             } catch (e: Exception) {
-                // 网络瞬断、信道重置或长连接超时时，主动销毁失效上下文并进行一次快速自动重连
-                if (isTransportFailure(e) && retryCount == 0) {
+                if (retryCount == 0 && (isTransportFailure(e) || isNegotiationOrCompatFailure(e))) {
                     retryCount++
-                    invalidateContext(config.id)
+                    invalidateContext(activeConfig.id)
+                    // AUTO 模式下遇到 SMB1 协商/IPC 枚举异常时，自动回退纯现代 SMB2~3 模式重连
+                    if (activeConfig.protocolMode == SmbProtocolMode.AUTO && isNegotiationOrCompatFailure(e)) {
+                        activeConfig = activeConfig.copy(protocolMode = SmbProtocolMode.SMB2_3)
+                    }
                     continue
                 }
                 if (isTransportFailure(e)) {
-                    invalidateContext(config.id)
+                    invalidateContext(activeConfig.id)
                 }
-                return@withContext Result.failure(Exception(formatSmbError(config, e), e))
+                return@withContext Result.failure(Exception(formatSmbError(activeConfig, e), e))
             }
         }
         @Suppress("UNREACHABLE_CODE")
@@ -947,6 +953,7 @@ object SmbClientManager {
         var remoteDir: SmbFile? = null
         var remoteTemp: SmbFile? = null
         var smbRaf: SmbRandomAccess? = null
+        var smbOutStream: java.io.OutputStream? = null
         var localRandomFile: RandomAccessFile? = null
         var uriStream: InputStream? = null
 
@@ -985,7 +992,7 @@ object SmbClientManager {
                 0L
             }
 
-            val resumeOffset = when {
+            var resumeOffset = when {
                 existingRemoteLen in 1L..totalSize -> existingRemoteLen
                 existingRemoteLen > totalSize -> {
                     try { remoteTemp.delete() } catch (_: Exception) {}
@@ -993,6 +1000,24 @@ object SmbClientManager {
                 }
                 else -> 0L
             }
+
+            // 优先打开 SMB 随机写入；若服务端不支持 openRandomAccess("rw")（如部分 NAS/macOS/路由器），则回退至标准顺序输出流从头上传
+            val activeSmbRaf: SmbRandomAccess? = try {
+                remoteTemp.openRandomAccess("rw").also { it.seek(resumeOffset) }
+            } catch (_: Exception) {
+                resumeOffset = 0L
+                try {
+                    if (remoteTemp.exists()) remoteTemp.delete()
+                } catch (_: Exception) {}
+                null
+            }
+            smbRaf = activeSmbRaf
+            val activeSmbOut: java.io.OutputStream? = if (activeSmbRaf == null) {
+                remoteTemp.openOutputStream()
+            } else {
+                null
+            }
+            smbOutStream = activeSmbOut
 
             workingTask = workingTask.copy(
                 bytesTransferred = resumeOffset,
@@ -1044,16 +1069,17 @@ object SmbClientManager {
                     }
                 }
 
-                val activeSmbRaf = remoteTemp.openRandomAccess("rw")
-                smbRaf = activeSmbRaf
-                activeSmbRaf.seek(resumeOffset)
-
                 val activeLocalFile = localRandomFile
                 val activeUriStream = uriStream
                 val readSource: (ByteArray, Int, Int) -> Int = if (activeLocalFile != null) {
                     { buf, off, len -> activeLocalFile.read(buf, off, len) }
                 } else {
                     { buf, off, len -> activeUriStream!!.read(buf, off, len) }
+                }
+                val writeSink: (ByteArray, Int, Int) -> Unit = if (activeSmbRaf != null) {
+                    { buf, off, len -> activeSmbRaf.write(buf, off, len) }
+                } else {
+                    { buf, off, len -> activeSmbOut!!.write(buf, off, len) }
                 }
 
                 val reporter = TransferProgressReporter(
@@ -1071,7 +1097,7 @@ object SmbClientManager {
 
                 val outcome = uploadWithBufferedPipeline(
                     readSource = readSource,
-                    smbRaf = activeSmbRaf,
+                    writeSink = writeSink,
                     startOffset = resumeOffset,
                     totalSize = totalSize,
                     isPaused = isPaused,
@@ -1083,8 +1109,10 @@ object SmbClientManager {
 
                 totalWritten = outcome.bytesTransferred
                 if (outcome.cancelled) {
-                    try { activeSmbRaf.close() } catch (_: Exception) {}
+                    try { activeSmbRaf?.close() } catch (_: Exception) {}
+                    try { activeSmbOut?.close() } catch (_: Exception) {}
                     smbRaf = null
+                    smbOutStream = null
                     try { remoteTemp.delete() } catch (_: Exception) {}
                     val cancelled = workingTask.copy(
                         bytesTransferred = 0L,
@@ -1097,6 +1125,7 @@ object SmbClientManager {
                 }
 
                 if (outcome.paused) {
+                    try { activeSmbOut?.flush() } catch (_: Exception) {}
                     val paused = workingTask.copy(
                         bytesTransferred = totalWritten,
                         progress = (totalWritten.toFloat() / totalSize).coerceIn(0f, 1f),
@@ -1107,8 +1136,11 @@ object SmbClientManager {
                     return paused
                 }
 
-                activeSmbRaf.close()
+                activeSmbRaf?.close()
                 smbRaf = null
+                activeSmbOut?.flush()
+                activeSmbOut?.close()
+                smbOutStream = null
                 localRandomFile?.close()
                 localRandomFile = null
                 uriStream?.close()
@@ -1122,7 +1154,13 @@ object SmbClientManager {
             val finalName = uniqueRemoteFileName(remoteDir, task.fileName)
             val finalRemote = SmbFile(remoteDir, finalName)
             try {
-                remoteTemp.renameTo(finalRemote)
+                try {
+                    remoteTemp.renameTo(finalRemote)
+                } catch (_: Exception) {
+                    // 部分共享服务端不允许临时文件跨扩展名 renameTo，兜底拷贝并清理临时文件
+                    remoteTemp.copyTo(finalRemote)
+                    try { remoteTemp.delete() } catch (_: Exception) {}
+                }
                 val completed = workingTask.copy(
                     fileName = finalName,
                     remoteUrl = finalRemote.canonicalPath,
@@ -1157,6 +1195,7 @@ object SmbClientManager {
             try { localRandomFile?.close() } catch (_: Exception) {}
             try { uriStream?.close() } catch (_: Exception) {}
             try { smbRaf?.close() } catch (_: Exception) {}
+            try { smbOutStream?.close() } catch (_: Exception) {}
             try { remoteTemp?.close() } catch (_: Exception) {}
             try { remoteDir?.close() } catch (_: Exception) {}
         }
@@ -1399,7 +1438,7 @@ object SmbClientManager {
      */
     private suspend fun uploadWithBufferedPipeline(
         readSource: (ByteArray, Int, Int) -> Int,
-        smbRaf: SmbRandomAccess,
+        writeSink: (ByteArray, Int, Int) -> Unit,
         startOffset: Long,
         totalSize: Long,
         isPaused: () -> Boolean,
@@ -1463,7 +1502,7 @@ object SmbClientManager {
                 }
                 val chunk = nextChunk.getOrNull() ?: break
                 try {
-                    smbRaf.write(chunk.data, 0, chunk.length)
+                    writeSink(chunk.data, 0, chunk.length)
                     totalWritten += chunk.length
                     onChunkWritten(totalWritten, chunk.length)
                 } finally {
@@ -1641,6 +1680,17 @@ object SmbClientManager {
             bytesPerSec >= 1024 -> String.format(Locale.US, "%.0f KB/s", bytesPerSec / 1024.0)
             else -> String.format(Locale.US, "%.0f B/s", bytesPerSec)
         }
+    }
+
+    private fun isNegotiationOrCompatFailure(error: Throwable): Boolean {
+        val msg = ((error.message ?: "") + " " + (error.cause?.message ?: "")).lowercase(Locale.ROOT)
+        return msg.contains("signing") ||
+            msg.contains("negotiate") ||
+            msg.contains("protocol") ||
+            msg.contains("dialect") ||
+            msg.contains("ipc$") ||
+            msg.contains("not_supported") ||
+            msg.contains("failed to connect")
     }
 
     private fun isTransportFailure(error: Throwable): Boolean {
